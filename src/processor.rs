@@ -222,8 +222,11 @@ fn actress_group_dir(actresses: &[String], unknown_dir: &str) -> String {
 }
 
 /// Standardized filename: `{number}-{UC|C}.{ext}`, extension falls back to mp4.
+/// A trailing `-C`/`-UC` marker already present on the number is stripped
+/// first so the suffix is never duplicated.
 fn standard_filename(movie_number: &str, original_filename: &str) -> String {
-    let suffix = if number::is_uncensored(movie_number) {
+    let base = number::strip_censor_marker(movie_number);
+    let suffix = if number::is_uncensored(&base) {
         "UC"
     } else {
         "C"
@@ -232,7 +235,7 @@ fn standard_filename(movie_number: &str, original_filename: &str) -> String {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("mp4");
-    format!("{}-{}.{}", movie_number, suffix, ext)
+    format!("{}-{}.{}", base, suffix, ext)
 }
 
 pub async fn run(
@@ -484,7 +487,7 @@ pub async fn process_one(
         .get_movie_info(&search_result.provider, &search_result.id)
         .await?;
 
-    let movie_number = movie_info.number.clone();
+    let movie_number = number::strip_censor_marker(&movie_info.number);
 
     reporter.emit(AppEvent::FileStage {
         filename: video.filename.clone(),
@@ -798,6 +801,24 @@ mod tests {
     #[test]
     fn test_standard_filename_no_extension() {
         assert_eq!(standard_filename("ABP-030", "ABP-030"), "ABP-030-C.mp4");
+    }
+
+    #[test]
+    fn test_standard_filename_strips_existing_c_marker() {
+        assert_eq!(standard_filename("SSIS-123-C", "x.mp4"), "SSIS-123-C.mp4");
+    }
+
+    #[test]
+    fn test_standard_filename_strips_existing_uc_marker() {
+        assert_eq!(standard_filename("SSIS-123-UC", "x.mp4"), "SSIS-123-C.mp4");
+    }
+
+    #[test]
+    fn test_standard_filename_uncensored_idempotent() {
+        assert_eq!(
+            standard_filename("HEYZO-1789-UC", "x.mp4"),
+            "HEYZO-1789-UC.mp4"
+        );
     }
 
     #[test]

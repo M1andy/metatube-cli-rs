@@ -25,6 +25,8 @@ static SUFFIX_RE: LazyLock<Regex> =
 static UNCENSORED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?i)(\d{4,6}[-_]\d{2,3}|(cz|gedo|k|n|kb|se)\d{2,4}|(heyzo|xxx-av|heydouga|kin8)[-_].+)|([hc]0930|h4610|av9898|1000giri)[-_][a-z\d]+$").unwrap()
 });
+static CENSOR_MARKER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[-_](uc|c)$").unwrap());
 
 /// Extracts a JAV movie ID from a raw filename string.
 /// Ported from `number.Trim()` in common/number/number.go.
@@ -71,6 +73,17 @@ pub fn is_uncensored(s: &str) -> bool {
     UNCENSORED_RE.is_match(s)
 }
 
+/// Strips trailing `-C`/`-UC` censor markers (case-insensitive, repeated)
+/// from an API-returned movie number so the suffix is never duplicated.
+pub fn strip_censor_marker(s: &str) -> String {
+    let mut s = s.trim().to_string();
+    while let Some(m) = CENSOR_MARKER_RE.find(&s) {
+        s.truncate(m.start());
+        s = s.trim_end().to_string();
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +112,7 @@ mod tests {
             ("[22sht.me]ABP-358_C.mkv", "ABP-358"),
             ("[98t.tv]vema-181-4k-C.mp4", "vema-181"),
             ("hhd800.com@HUNTB-269", "HUNTB-269"),
+            ("123.com@SSIS-123.mp4", "SSIS-123"),
             ("jav20s8.com@GIGL-677_4K.mp4", "GIGL-677"),
             ("hhd800.com@midv00574hhb_60fps", "midv00574"),
             ("hhd800.com@jums00150hhb", "jums00150"),
@@ -227,6 +241,39 @@ mod tests {
         ];
         for case in &censored {
             assert!(!is_uncensored(case), "{} should NOT be uncensored", case);
+        }
+    }
+
+    #[test]
+    fn test_strip_censor_marker() {
+        let cases = vec![
+            // --- marker stripping ---
+            ("ABP-030-C", "ABP-030"),
+            ("ABP-030-UC", "ABP-030"),
+            ("ABP-030-c", "ABP-030"),
+            ("ABP-030_uc", "ABP-030"),
+            // --- repeated markers ---
+            ("ABP-030-C-C", "ABP-030"),
+            ("ABP-030-UC-C", "ABP-030"),
+            // --- no marker: unchanged ---
+            ("ABP-030", "ABP-030"),
+            ("HEYZO-1789", "HEYZO-1789"),
+            ("FC2-123456", "FC2-123456"),
+            // --- other endings: not censored markers ---
+            ("ABP-030-UCD", "ABP-030-UCD"),
+            ("ABP-030-CD", "ABP-030-CD"),
+            // --- empty / marker only ---
+            ("", ""),
+            ("-C", ""),
+        ];
+
+        for (input, expected) in &cases {
+            assert_eq!(
+                strip_censor_marker(input),
+                *expected,
+                "strip_censor_marker({:?})",
+                input
+            );
         }
     }
 }
