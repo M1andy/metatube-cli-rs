@@ -1,10 +1,20 @@
-use crate::tui::event::{AppEvent, Reporter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
 use tracing::{debug, warn};
+
+use crate::tui::event::{AppEvent, Reporter};
 
 pub(crate) const VIDEO_EXTENSIONS: &[&str] =
     &["mp4", "mkv", "avi", "wmv", "flv", "ts", "mov", "webm"];
+
+pub fn is_video(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        VIDEO_EXTENSIONS
+            .iter()
+            .any(|ext| e.eq_ignore_ascii_case(ext))
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct VideoFile {
@@ -14,80 +24,78 @@ pub struct VideoFile {
     pub filename: String,
 }
 
-pub async fn scan(dir: &str, min_size: u64, reporter: Arc<dyn Reporter>) -> Vec<VideoFile> {
-    let dir = dir.to_string();
-    tokio::task::spawn_blocking(move || {
-        let mut files = Vec::new();
-        let mut dirs_visited = 0usize;
-        scan_recursive(
-            std::path::Path::new(&dir),
-            min_size,
-            &mut files,
-            reporter.as_ref(),
-            &mut dirs_visited,
-        );
-        debug!("→ 扫描完成，共 {} 个视频文件", files.len());
-        files
-    })
-    .await
-    .expect("scan spawn_blocking panicked")
-}
-
-fn scan_recursive(
-    dir: &std::path::Path,
+/// 迭代遍历，每次只持有一个目录的句柄。跳过输出目录和失败归档。
+pub async fn scan(
+    dir: &Path,
+    excluded: &[&Path],
     min_size: u64,
-    files: &mut Vec<VideoFile>,
-    reporter: &dyn Reporter,
-    dirs_visited: &mut usize,
-) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_e) => {
-            warn!("⚠ 无法读取目录: {}", dir.display());
-            return;
-        }
-    };
-    *dirs_visited += 1;
-    reporter.emit(AppEvent::ScanProgress {
-        dirs: *dirs_visited,
-    });
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        if file_type.is_dir() {
-            scan_recursive(&path, min_size, files, reporter, dirs_visited);
-        } else if file_type.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if VIDEO_EXTENSIONS.contains(&ext.to_lowercase().as_str()) {
-                    if let Ok(meta) = path.metadata() {
-                        let size = meta.len();
-                        if size >= min_size {
-                            files.push(VideoFile {
-                                filename: path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_string(),
-                                path,
-                                size,
-                            });
-                        }
+    reporter: Arc<dyn Reporter>,
+) -> anyhow::Result<Vec<VideoFile>> {
+    let root = dir.to_path_buf();
+    let excluded: Vec<_> = excluded.iter().map(|p| p.to_path_buf()).collect();
+    tokio::task::spawn_blocking(move || {
+        let canonical = root.canonicalize()?;
+        let excluded: Vec<_> = excluded
+            .into_iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .filter_map(|path| {
+                path.strip_prefix(&canonical)
+                    .ok()
+                    .map(|suffix| root.join(suffix))
+            })
+            .collect();
+        let mut pending = vec![root];
+        let mut files = Vec::new();
+        let mut dirs = 0;
+        while let Some(dir) = pending.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if dirs == 0 => return Err(e.into()),
+                Err(e) => {
+                    warn!("无法读取目录 {}: {e}", dir.display());
+                    continue;
+                }
+            };
+            dirs += 1;
+            reporter.emit(AppEvent::ScanProgress { dirs });
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if kind.is_dir() {
+                    if !excluded.contains(&path) {
+                        pending.push(path);
                     }
+                    continue;
+                }
+                if !kind.is_file() || !is_video(&path) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.len() >= min_size {
+                    files.push(VideoFile {
+                        filename: entry.file_name().to_string_lossy().into_owned(),
+                        path,
+                        size: meta.len(),
+                    });
                 }
             }
         }
-    }
+        debug!("→ 扫描完成，共 {} 个视频文件", files.len());
+        Ok(files)
+    })
+    .await?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::tui::event::NoopReporter;
     use std::fs;
     use std::io::Write;
+    use std::sync::Arc;
+
+    use super::{scan, VIDEO_EXTENSIONS};
+    use crate::tui::event::{NoopReporter, Reporter};
 
     fn make_file(dir: &std::path::Path, name: &str, size: usize) {
         let path = dir.join(name);
@@ -109,7 +117,7 @@ mod tests {
     #[tokio::test]
     async fn test_scan_empty_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let files = scan(dir.path().to_str().unwrap(), 0, noop_reporter()).await;
+        let files = scan(dir.path(), &[], 0, noop_reporter()).await.unwrap();
         assert!(files.is_empty());
     }
 
@@ -121,7 +129,7 @@ mod tests {
         make_file(dir.path(), "movie.mkv", 2048);
         make_file(dir.path(), "image.jpg", 512);
 
-        let files = scan(dir.path().to_str().unwrap(), 0, noop_reporter()).await;
+        let files = scan(dir.path(), &[], 0, noop_reporter()).await.unwrap();
         assert_eq!(files.len(), 2);
         let names: Vec<&str> = files.iter().map(|f| f.filename.as_str()).collect();
         assert!(names.contains(&"video.mp4"));
@@ -134,7 +142,7 @@ mod tests {
         make_file(dir.path(), "small.mp4", 100);
         make_file(dir.path(), "big.mp4", 5000);
 
-        let files = scan(dir.path().to_str().unwrap(), 1024, noop_reporter()).await;
+        let files = scan(dir.path(), &[], 1024, noop_reporter()).await.unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename, "big.mp4");
     }
@@ -147,7 +155,7 @@ mod tests {
         make_file(dir.path(), "root.mp4", 1024);
         make_file(&sub, "nested.avi", 1024);
 
-        let files = scan(dir.path().to_str().unwrap(), 0, noop_reporter()).await;
+        let files = scan(dir.path(), &[], 0, noop_reporter()).await.unwrap();
         assert_eq!(files.len(), 2);
     }
 
@@ -158,7 +166,7 @@ mod tests {
         make_file(dir.path(), "movie.MKV", 1024);
         make_file(dir.path(), "clip.Mp4", 1024);
 
-        let files = scan(dir.path().to_str().unwrap(), 0, noop_reporter()).await;
+        let files = scan(dir.path(), &[], 0, noop_reporter()).await.unwrap();
         assert_eq!(files.len(), 3);
     }
 
@@ -167,7 +175,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         make_file(dir.path(), "test.mp4", 4321);
 
-        let files = scan(dir.path().to_str().unwrap(), 0, noop_reporter()).await;
+        let files = scan(dir.path(), &[], 0, noop_reporter()).await.unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename, "test.mp4");
         assert_eq!(files[0].size, 4321);
@@ -199,7 +207,7 @@ mod tests {
 
         let reporter = Arc::new(Collector::default());
         let reporter_clone: Arc<dyn Reporter> = reporter.clone();
-        let files = scan(dir.path().to_str().unwrap(), 0, reporter_clone).await;
+        let files = scan(dir.path(), &[], 0, reporter_clone).await.unwrap();
         assert_eq!(files.len(), 2);
 
         let events = reporter.events.lock().unwrap();

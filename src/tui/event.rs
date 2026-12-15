@@ -1,9 +1,10 @@
 /// 业务侧 → TUI 的事件模型与上报接口。
 /// 业务代码只依赖这里的 `Reporter`，不感知渲染细节；
 /// 非 TTY / `--no-tui` 模式下使用 `NoopReporter`，行为退化为纯文本日志。
-use chrono::{DateTime, Local};
 use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
+
+use chrono::{DateTime, Local};
 use tracing::Level;
 
 /// 单个文件的处理阶段。
@@ -27,7 +28,7 @@ impl Stage {
 }
 
 /// 单个文件的最终结果（细节原因经 tracing 日志进入日志面板）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum FileStatus {
     Success,
     Skipped,
@@ -103,7 +104,7 @@ impl Reporter for NoopReporter {
     fn emit(&self, _event: AppEvent) {}
 }
 
-/// 通道背书的实现：发送方从不阻塞，通道满或接收端已关闭时静默丢弃。
+/// 高频进度允许合并或丢帧，任务结果、轮次和退出事件需要可靠送达。
 pub struct ChannelReporter {
     tx: SyncSender<AppEvent>,
 }
@@ -116,13 +117,20 @@ impl ChannelReporter {
 
 impl Reporter for ChannelReporter {
     fn emit(&self, event: AppEvent) {
-        let _ = self.tx.try_send(event);
+        match event {
+            AppEvent::ScanProgress { .. } | AppEvent::FileStage { .. } | AppEvent::Log { .. } => {
+                let _ = self.tx.try_send(event);
+            }
+            _ => {
+                let _ = self.tx.send(event);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AppEvent, ChannelReporter, NoopReporter, Reporter, Stage};
 
     /// 断言 ChannelReporter 在接收端存活时事件可达。
     #[test]
@@ -142,13 +150,13 @@ mod tests {
         reporter.emit(AppEvent::Shutdown);
     }
 
-    /// 通道满时丢弃事件而不是阻塞业务线程。
+    /// 通道满时高频进度可丢帧。
     #[test]
     fn test_channel_reporter_drops_when_full() {
         let (tx, _rx) = std::sync::mpsc::sync_channel::<AppEvent>(1);
         let reporter = ChannelReporter::new(tx);
         reporter.emit(AppEvent::ScanStart);
-        reporter.emit(AppEvent::ScanStart); // 满了，应被丢弃
+        reporter.emit(AppEvent::ScanProgress { dirs: 1 }); // 满了，应被丢弃
     }
 
     #[test]

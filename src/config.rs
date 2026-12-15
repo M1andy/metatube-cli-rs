@@ -1,9 +1,10 @@
 /// CLI argument parsing with config.toml support.
 /// Priority: CLI args > env vars > config.toml > defaults.
+use std::path::{Path, PathBuf};
+
 use anyhow::{bail, Context};
 use clap::Parser;
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
 /// Run mode: single scan, scheduled, or file-system watch.
@@ -74,7 +75,7 @@ struct RawConfig {
     proxy: Option<String>,
 
     /// Path to config.toml (skips auto-discovery)
-    #[arg(long, env = "CONFIG")]
+    #[arg(long, visible_alias = "config", env = "CONFIG")]
     config_path: Option<PathBuf>,
 
     /// Directory for failed videos (default: <jav_output>/../JAV_failed)
@@ -209,6 +210,13 @@ impl Config {
             .or_else(|| file.as_ref().and_then(|f| f.unknown_actress_dir.clone()))
             .unwrap_or_else(|| "1-未知演员".into());
 
+        let concurrency = raw
+            .concurrency
+            .or_else(|| file.as_ref().and_then(|f| f.concurrency))
+            .unwrap_or(4);
+        if concurrency == 0 {
+            bail!("并发数 concurrency 必须大于 0");
+        }
         Ok(Self {
             mode,
             jav_download,
@@ -230,10 +238,7 @@ impl Config {
                 .or_else(|| file.as_ref().and_then(|f| f.min_size_mb))
                 .unwrap_or(300),
             cron_expr,
-            concurrency: raw
-                .concurrency
-                .or_else(|| file.as_ref().and_then(|f| f.concurrency))
-                .unwrap_or(4),
+            concurrency,
             dry_run: raw.dry_run || file.as_ref().and_then(|f| f.dry_run).unwrap_or(false),
             no_tui: raw.no_tui
                 || raw.no_progress
@@ -250,7 +255,7 @@ impl Config {
     }
 
     pub fn min_size_bytes(&self) -> u64 {
-        self.min_size_mb * 1024 * 1024
+        self.min_size_mb.saturating_mul(1024 * 1024)
     }
 }
 
@@ -316,7 +321,9 @@ fn discover_config_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::{Path, PathBuf};
+
+    use super::{load_config_file, parse_mode, Config, ConfigFile, RunMode};
 
     #[test]
     fn test_parse_mode_valid() {

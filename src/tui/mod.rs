@@ -5,15 +5,17 @@ pub mod app;
 pub mod event;
 pub mod ui;
 
-use crate::tui::app::App;
-use crate::tui::event::AppEvent;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::DefaultTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::DefaultTerminal;
 use tracing::error;
+
+use crate::tui::app::App;
+use crate::tui::event::AppEvent;
 
 /// 渲染 tick 间隔（同时也是键盘事件的响应粒度）。
 const TICK: Duration = Duration::from_millis(100);
@@ -30,35 +32,32 @@ pub fn setup() -> std::io::Result<DefaultTerminal> {
 }
 
 /// TUI 渲染线程主循环。线程返回前恢复终端。
-#[allow(clippy::too_many_arguments)]
 pub fn render_loop(
     mut terminal: DefaultTerminal,
     rx: Receiver<AppEvent>,
     quit_flag: Arc<AtomicBool>,
-    mode_label: &'static str,
-    server_url: String,
-    dry_run: bool,
-    concurrency: usize,
+    mut app: App,
 ) {
-    let mut app = App::new(mode_label, server_url).with_meta(dry_run, concurrency);
-
-    loop {
-        // 批量消费业务事件，超时当作一次 tick
-        match rx.recv_timeout(TICK) {
-            Ok(ev) => {
-                app.handle_event(ev);
-                while let Ok(ev) = rx.try_recv() {
-                    app.handle_event(ev);
+    let mut dirty = true;
+    let mut last_second = 0;
+    while !app.exit {
+        // 在固定帧间隔内连续消费事件，避免按每条日志重绘或饿死键盘输入。
+        let deadline = Instant::now() + TICK;
+        while !app.exit && Instant::now() < deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => {
+                    app.handle_event(event);
+                    dirty = true;
                 }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => app.exit = true,
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            // 发送端全部关闭：业务已结束且不再有事件来源
-            Err(RecvTimeoutError::Disconnected) => app.exit = true,
         }
-        app.tick += 1;
+        app.tick = app.tick.wrapping_add(1);
 
         // 键盘事件（非阻塞扫描，只处理按下）
         while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+            dirty = true;
             let event = match crossterm::event::read() {
                 Ok(ev) => ev,
                 Err(e) => {
@@ -76,7 +75,11 @@ pub fn render_loop(
             }
 
             // 帮助浮层打开时：仅响应关闭浮层，其余按键不透传
-            if app.show_help {
+            if app.show_help
+                && !matches!(key.code, KeyCode::Char('q'))
+                && !(key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
                 if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
                     app.show_help = false;
                 }
@@ -103,15 +106,19 @@ pub fn render_loop(
             }
         }
 
-        if let Err(e) = terminal.draw(|f| ui::render(&mut app, f)) {
+        let second = app.elapsed_secs();
+        dirty |= app.scanning || !app.tasks.is_empty() || second != last_second;
+        if app.exit || !dirty {
+            continue;
+        }
+        last_second = second;
+        dirty = false;
+        if let Err(e) = terminal.draw(|f| ui::render(&app, f)) {
             error!("TUI 渲染失败: {}", e);
             app.exit = true;
         }
-
-        if app.exit {
-            break;
-        }
     }
+    quit_flag.store(true, Ordering::Relaxed);
 
     ratatui::restore();
 }

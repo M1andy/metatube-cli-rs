@@ -1,419 +1,316 @@
-/// 渲染布局：头部信息 / 进度区 / 任务与统计 / 日志 / 状态栏。
-/// 进度条使用 ratatui Gauge 的 Unicode 模式（█▉▊▋▌▍▎▏ 八分块平滑渐变），
-/// spinner 使用盲文字符帧动画，全程无 ASCII 字符进度。
-/// 长日志自动换行（按显示行计算视口）；终端过小时展示提示页；
-/// 颜色只用终端标准色，浅色 / 256 色主题下均可正常降级。
-use super::app::{App, LogLine, RECENT_FAILURES_MAX};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+//! 响应式终端布局。宽度按终端列数计算，为进度和任务阶段预留位置。
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 use tracing::Level;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const BORDER: Color = Color::DarkGray;
-const ACCENT: Color = Color::Cyan;
+use super::app::{App, LogLine, TASKS_VISIBLE_MAX};
+use super::event::Stage;
 
-/// 终端过小提示页阈值：低于该尺寸时不渲染正常布局。
+const BASE: Color = Color::Rgb(15, 21, 33);
+const PANEL: Color = Color::Rgb(22, 31, 46);
+const BORDER: Color = Color::Rgb(65, 84, 110);
+const TEXT: Color = Color::Rgb(226, 234, 248);
+const MUTED: Color = Color::Rgb(154, 172, 198);
+const ACCENT: Color = Color::Rgb(102, 213, 240);
+const GREEN: Color = Color::Rgb(96, 224, 178);
+const GOLD: Color = Color::Rgb(251, 199, 107);
+const RED: Color = Color::Rgb(255, 135, 147);
+const VIOLET: Color = Color::Rgb(187, 168, 255);
+
 pub const MIN_WIDTH: u16 = 50;
-pub const MIN_HEIGHT: u16 = 25;
+pub const MIN_HEIGHT: u16 = 16;
 
-/// 头部省略服务器 URL 的宽度阈值。
-const HEADER_COMPACT_WIDTH: u16 = 70;
+fn panel(title: impl Into<String>, color: Color) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER))
+        .style(Style::default().bg(PANEL).fg(TEXT))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" {} ", title.into()),
+            Style::default().fg(color).bold(),
+        ))
+}
 
-pub fn render(app: &mut App, frame: &mut Frame) {
+pub fn render(app: &App, frame: &mut Frame) {
     let area = frame.area();
+    frame.render_widget(Block::default().bg(BASE).fg(TEXT), area);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         render_too_small(frame, area);
         return;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(10),
-            Constraint::Length(8),
-            Constraint::Length(1),
-        ])
-        .split(area);
-
-    render_header(frame, chunks[0], app);
-    render_progress(frame, chunks[1], app);
-    render_body(frame, chunks[2], app);
-    render_logs(frame, chunks[3], app);
-    render_status(frame, chunks[4], app);
-
+    let area = area.inner(Margin::new(u16::from(area.width >= 64), 0));
+    let logs = (area.height / 3).max(4);
+    let [header, progress, body, logs, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(4),
+        Constraint::Min(5),
+        Constraint::Length(logs),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let [tasks, stats] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length((body.width / 3).clamp(18, 30)),
+    ])
+    .areas(body);
+    render_header(frame, header, app);
+    render_progress(frame, progress, app);
+    render_tasks(frame, tasks, app);
+    render_stats(frame, stats, app);
+    render_logs(frame, logs, app);
+    render_status(frame, footer, app);
     if app.show_help {
         render_help(frame, area);
     }
 }
 
-/// 终端过小：居中提示，不渲染正常布局（避免挤压变形）。
 fn render_too_small(frame: &mut Frame, area: Rect) {
-    let text = vec![
-        Line::from(Span::styled(
-            "终端尺寸过小",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            format!(
-                "当前 {}×{}，建议至少 {}×{}",
-                area.width, area.height, MIN_WIDTH, MIN_HEIGHT
-            ),
-            Style::default().fg(Color::Gray),
-        )),
-        Line::from(Span::styled(
-            "请调整窗口大小后继续",
-            Style::default().fg(Color::DarkGray),
-        )),
+    let lines = vec![
+        Line::from("终端尺寸过小").fg(GOLD).bold(),
+        Line::from(format!(
+            "当前 {}×{}，建议至少 {}×{}",
+            area.width, area.height, MIN_WIDTH, MIN_HEIGHT
+        ))
+        .fg(MUTED),
+        Line::from("请调整窗口大小后继续").fg(MUTED),
     ];
+    let center = center_rect(area, area.width, area.height.min(4));
     frame.render_widget(
-        Paragraph::new(text).centered().wrap(Wrap { trim: true }),
-        area,
+        Paragraph::new(lines).centered().wrap(Wrap { trim: true }),
+        center,
     );
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let title = format!(" metatube-cli-rs v{} ", env!("CARGO_PKG_VERSION"));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(title);
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let label = Style::default()
-        .fg(Color::Gray)
-        .add_modifier(Modifier::BOLD);
     let mut spans = vec![
-        Span::styled("模式: ", label),
-        Span::styled(app.mode_label, Style::default().fg(Color::Yellow)),
+        " METATUBE ".fg(BASE).bg(ACCENT).bold(),
+        format!("  {}  ", app.mode_label).fg(TEXT).bold(),
+        format!("并发: {}  ", app.concurrency).fg(MUTED),
     ];
-
-    // 窄终端下省略服务器地址，保证关键信息不被截断
-    if inner.width >= HEADER_COMPACT_WIDTH {
-        spans.push(Span::raw("  │  "));
-        spans.push(Span::styled("服务器: ", label));
-        spans.push(Span::styled(
-            app.server_url.as_str(),
-            Style::default().fg(Color::Green),
-        ));
-    }
-
-    spans.push(Span::raw("  │  "));
-    spans.push(Span::styled("并发: ", label));
-    spans.push(Span::styled(
-        app.concurrency.to_string(),
-        Style::default().fg(Color::Green),
-    ));
-
     if app.dry_run {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            " 预览模式 ",
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        ));
+        spans.push(" 预览模式 ".fg(BASE).bg(GOLD).bold());
     }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)).centered(), inner);
+    let title = Line::from(spans);
+    let spare = (area.width as usize).saturating_sub(title.width() + 2);
+    frame.render_widget(title, area);
+    if area.width >= 70 && spare > 8 {
+        let version = concat!("  v", env!("CARGO_PKG_VERSION"));
+        frame.render_widget(
+            Line::from(vec![
+                truncate(&app.server_url, spare.saturating_sub(version.len())).fg(MUTED),
+                version.fg(ACCENT),
+            ])
+            .right_aligned(),
+            area,
+        );
+    }
 }
 
 fn render_progress(frame: &mut Frame, area: Rect, app: &App) {
-    // 致命错误优先展示：程序已无法继续，提示用户退出
-    if let Some(msg) = &app.fatal {
-        let text = Line::from(vec![
-            Span::styled("✗ ", Style::default().fg(Color::Red)),
-            Span::styled(
-                "发生错误",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(truncate(msg, 60), Style::default().fg(Color::Red)),
-            Span::raw("  "),
-            Span::styled("— 按 q 或 Esc 退出", Style::default().fg(Color::DarkGray)),
-        ]);
-        frame.render_widget(Paragraph::new(text).centered(), area);
-        return;
-    }
-
-    // 完成汇总：一轮结束后展示结果，等待用户手动退出
-    if let Some(r) = &app.last_round {
-        let (mark, title, title_style) = if r.interrupted {
-            (
-                "⏸ ",
-                "已中断",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
+    let (label, color) = if app.fatal.is_some() {
+        ("发生错误", RED)
+    } else if app.scanning {
+        ("正在扫描目录", ACCENT)
+    } else if let Some(r) = &app.last_round {
+        if r.interrupted {
+            ("已中断", GOLD)
+        } else if r.failed > 0 {
+            ("处理完成", GOLD)
         } else {
-            (
-                "✓ ",
-                "处理完成",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )
-        };
-        let mut spans = vec![
-            Span::styled(
-                mark,
-                Style::default().fg(if r.interrupted {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                }),
-            ),
-            Span::styled(title, title_style),
-            Span::raw("  "),
-            Span::styled(
-                format!("{} 成功", r.success),
-                Style::default().fg(Color::Green),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("{} 跳过", r.skipped),
-                Style::default().fg(Color::Yellow),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("{} 失败", r.failed),
-                Style::default().fg(Color::Red),
-            ),
-        ];
-        if r.interrupted && app.total > app.done {
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                format!("（未完成 {}/{}）", app.total - app.done, app.total),
-                Style::default().fg(Color::Gray),
-            ));
+            ("处理完成", GREEN)
         }
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            "— 按 q 或 Esc 退出",
-            Style::default().fg(Color::DarkGray),
-        ));
-        frame.render_widget(Paragraph::new(Line::from(spans)).centered(), area);
+    } else if app.round_active {
+        ("整理进度", ACCENT)
+    } else if app.watch_processing() {
+        ("文件监视", GREEN)
+    } else if app.watch_dir.is_some() {
+        ("等待新视频文件", GREEN)
+    } else {
+        ("准备中", ACCENT)
+    };
+
+    let block = panel(label, color);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [top, bar] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+    if let Some(message) = &app.fatal {
+        frame.render_widget(
+            Line::from(truncate(message, inner.width as usize)).fg(RED),
+            top,
+        );
+        frame.render_widget("按 q 或 Esc 退出".fg(MUTED), bar);
         return;
     }
-
     if app.scanning {
-        let text = Line::from(vec![
-            Span::styled(
-                format!("{} ", app.spinner_frame()),
-                Style::default().fg(ACCENT),
-            ),
-            Span::styled("正在扫描目录...", Style::default().fg(Color::Gray)),
-            Span::raw(format!("  已遍历 {} 个目录", app.scan_dirs)),
-        ]);
-        frame.render_widget(Paragraph::new(text), area);
+        frame.render_widget(
+            Line::from(format!(
+                "{}  已遍历 {} 个目录",
+                app.spinner_frame(),
+                app.scan_dirs
+            ))
+            .fg(ACCENT),
+            top,
+        );
         return;
     }
-
-    if app.round_active && app.total > 0 {
-        let ratio = (app.done as f64 / app.total as f64).clamp(0.0, 1.0);
+    if let Some(round) = &app.last_round {
+        let mut spans = vec![
+            format!("{} 成功  ", round.success).fg(GREEN),
+            format!("{} 跳过  ", round.skipped).fg(GOLD),
+            format!("{} 失败", round.failed).fg(RED),
+        ];
+        if round.interrupted {
+            spans.push(
+                format!(
+                    "  未完成 {}/{}",
+                    app.total.saturating_sub(app.done),
+                    app.total
+                )
+                .fg(GOLD),
+            );
+        }
+        frame.render_widget(Line::from(spans), top);
+        if app.total == 0 {
+            frame.render_widget("没有符合条件的视频".fg(MUTED), bar);
+            return;
+        }
+    } else if app.round_active && app.total > 0 {
         let eta = app
             .eta_secs()
-            .map(|s| format!("  ETA {}", format_duration(s)))
+            .map(|s| format!("  ·  剩余 {}", format_duration(s)))
             .unwrap_or_default();
-        let label = format!(" {}/{}{} ", app.done, app.total, eta);
-        let gauge = Gauge::default()
+        frame.render_widget(
+            Line::from(vec![
+                format!("{} / {}  ", app.done, app.total).fg(TEXT).bold(),
+                format!("{:.0}%", app.done as f64 * 100.0 / app.total as f64).fg(ACCENT),
+                eta.fg(MUTED),
+            ]),
+            top,
+        );
+    } else {
+        let text = if app.watch_processing() {
+            format!(
+                "{}  正在处理 {} 个文件   ✓ {}   ✗ {}",
+                app.spinner_frame(),
+                app.tasks.len(),
+                app.stats.success,
+                app.stats.failed
+            )
+        } else {
+            format!("累计 {} 个文件", app.done)
+        };
+        frame.render_widget(Line::from(text).fg(color), top);
+        if let Some(path) = &app.watch_dir {
+            frame.render_widget(
+                Line::from(truncate(&path.display().to_string(), bar.width as usize)).fg(MUTED),
+                bar,
+            );
+        }
+        return;
+    }
+    let ratio = (app.done as f64 / app.total.max(1) as f64).clamp(0.0, 1.0);
+    frame.render_widget(
+        Gauge::default()
             .ratio(ratio)
             .use_unicode(true)
-            .label(label)
-            .gauge_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
-        frame.render_widget(gauge, area);
-        return;
-    }
-
-    // watch 模式处理中：文件陆续到来，无总量概念，展示活动任务与累计统计
-    if app.watch_processing() {
-        let text = Line::from(vec![
-            Span::styled(
-                format!("{} ", app.spinner_frame()),
-                Style::default().fg(ACCENT),
-            ),
-            Span::styled(
-                format!("正在处理 {} 个文件", app.tasks.len()),
-                Style::default().fg(Color::Gray),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("✓ {}", app.stats.success),
-                Style::default().fg(Color::Green),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!("✗ {}", app.stats.failed),
-                Style::default().fg(Color::Red),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(text), area);
-        return;
-    }
-
-    // 空闲（watch 等待新文件 / once·cron 启动前）
-    let idle_text = if app.mode_label.contains("监视") {
-        "等待新视频文件..."
-    } else {
-        "准备中..."
-    };
-    let text = Line::from(vec![
-        Span::styled(
-            format!("{} ", app.spinner_frame()),
-            Style::default().fg(ACCENT),
-        ),
-        Span::styled(idle_text, Style::default().fg(Color::Gray)),
-    ]);
-    frame.render_widget(Paragraph::new(text), area);
-}
-
-fn render_body(frame: &mut Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(area);
-
-    render_tasks(frame, cols[0], app);
-    render_stats(frame, cols[1], app);
+            .label("")
+            .gauge_style(Style::default().fg(color).bg(BORDER)),
+        bar,
+    );
 }
 
 fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if app.tasks.is_empty() { BORDER } else { ACCENT }))
-        .title(" 当前任务 ");
-
+    let block = panel(format!("当前任务  {}", app.tasks.len()), ACCENT);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
+    let width = inner.width as usize;
     let visible = inner.height as usize;
-    let mut items: Vec<ListItem<'_>> = Vec::new();
-
-    if app.tasks.is_empty() {
-        items.push(ListItem::new(Line::from(Span::styled(
-            "暂无活动任务",
-            Style::default().fg(Color::DarkGray),
-        ))));
-        frame.render_widget(List::new(items), inner);
-        return;
-    }
-
-    let shown: usize = app
+    let shown = app
         .tasks
         .len()
-        .min(super::app::TASKS_VISIBLE_MAX)
-        .min(visible.saturating_sub(1).max(1));
-
+        .min(TASKS_VISIBLE_MAX)
+        .min(visible - usize::from(app.tasks.len() > visible));
+    let mut lines = Vec::with_capacity(visible);
     for task in app.tasks.iter().take(shown) {
-        let stage_label = task.stage.map(|s| s.label()).unwrap_or("识别番号");
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled(
-                format!("{} ", app.spinner_frame()),
-                Style::default().fg(ACCENT),
-            ),
-            Span::styled(task.filename.as_str(), Style::default().fg(Color::White)),
-            Span::styled(
-                format!(" ─ {}", stage_label),
-                Style::default().fg(Color::Gray),
-            ),
-        ])));
+        let stage = task.stage.map(Stage::label).unwrap_or("识别番号");
+        let color = match task.stage {
+            Some(Stage::Detail) => VIOLET,
+            Some(Stage::Normalize) => GOLD,
+            Some(Stage::Move) => GREEN,
+            _ => ACCENT,
+        };
+        let name = truncate(&task.filename, width.saturating_sub(stage.width() + 4));
+        let gap = width.saturating_sub(name.width() + stage.width() + 2);
+        lines.push(Line::from(vec![
+            format!("{} ", app.spinner_frame()).fg(color),
+            name.fg(TEXT),
+            " ".repeat(gap).into(),
+            stage.fg(color),
+        ]));
     }
-
-    let hidden = app.tasks.len().saturating_sub(shown);
-    if hidden > 0 && items.len() < visible {
-        items.push(ListItem::new(Line::from(Span::styled(
-            format!("… 还有 {} 个任务", hidden),
-            Style::default().fg(Color::DarkGray),
-        ))));
+    if app.tasks.len() > shown {
+        lines.push(Line::from(format!("… 还有 {} 个任务", app.tasks.len() - shown)).fg(MUTED));
+    } else if app.tasks.is_empty() && app.recent_failures.is_empty() {
+        let hint = if app.scanning {
+            "正在查找视频文件"
+        } else if app.last_round.is_some() {
+            "本轮任务已结束"
+        } else {
+            "暂无活动任务"
+        };
+        lines.resize(visible.saturating_sub(1) / 2, Line::default());
+        lines.push(Line::from(hint).centered().fg(MUTED));
     }
-
-    frame.render_widget(List::new(items), inner);
+    if !app.recent_failures.is_empty() && lines.len() + 2 <= visible {
+        if !lines.is_empty() && lines.len() + 3 <= visible {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from("最近失败").fg(RED).bold());
+        for (file, reason) in app.recent_failures.iter().rev().take(visible - lines.len()) {
+            let name = truncate(file, width / 2);
+            let remaining = width.saturating_sub(name.width() + 3);
+            lines.push(Line::from(vec![
+                name.fg(TEXT),
+                " · ".fg(MUTED),
+                truncate(reason, remaining).fg(RED),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_stats(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .title(" 统计 ");
-
+    let block = panel("统计", VIOLET);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-
-    // watch 模式无轮次总量，展示累计处理数而非 N/0
-    let progress_line = if app.total == 0 {
-        format!("累计    {}", app.done)
-    } else {
-        format!("进度    {}/{}", app.done, app.total)
+    let row = |label: &'static str, value: String, color: Color| {
+        let gap = (inner.width as usize).saturating_sub(label.width() + value.width());
+        Line::from(vec![
+            label.fg(color),
+            " ".repeat(gap).into(),
+            value.fg(color).bold(),
+        ])
     };
-
     let mut lines = vec![
-        Line::from(vec![
-            Span::styled("✓ 成功  ", Style::default().fg(Color::Green)),
-            Span::styled(
-                app.stats.success.to_string(),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("→ 跳过  ", Style::default().fg(Color::Yellow)),
-            Span::styled(
-                app.stats.skipped.to_string(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("✗ 失败  ", Style::default().fg(Color::Red)),
-            Span::styled(
-                app.stats.failed.to_string(),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![Span::styled(
-            progress_line,
-            Style::default().fg(Color::Gray),
-        )]),
-        Line::from(vec![
-            Span::styled("运行    ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format_duration(app.elapsed_secs()),
-                Style::default().fg(Color::Gray),
-            ),
-        ]),
+        row("成功", app.stats.success.to_string(), GREEN),
+        row("跳过", app.stats.skipped.to_string(), GOLD),
+        row("失败", app.stats.failed.to_string(), RED),
     ];
-
-    if !app.recent_failures.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "最近失败",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )));
-        let width = inner.width.saturating_sub(4) as usize;
-        for (filename, reason) in app.recent_failures.iter().take(RECENT_FAILURES_MAX) {
-            let text = if width > filename.chars().count() + 3 {
-                format!("{} — {}", filename, reason)
-            } else {
-                filename.clone()
-            };
-            lines.push(Line::from(Span::styled(
-                truncate(&text, width.max(8)),
-                Style::default().fg(Color::Red),
-            )));
-        }
+    if inner.height >= 6 {
+        lines.push(Line::default());
     }
-
+    if app.total == 0 {
+        lines.push(row("累计", app.done.to_string(), TEXT));
+    } else {
+        lines.push(row("进度", format!("{}/{}", app.done, app.total), TEXT));
+    }
+    lines.push(row("运行", format_duration(app.elapsed_secs()), MUTED));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -423,11 +320,14 @@ fn render_logs(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         " 日志 ".to_string()
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .title(title);
+    let block = panel(
+        title.trim(),
+        if app.log_scroll_offset > 0 {
+            GOLD
+        } else {
+            MUTED
+        },
+    );
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -441,21 +341,19 @@ fn render_logs(frame: &mut Frame, area: Rect, app: &App) {
     // 尾部窗口跟随 + 手动滚动偏移（按逻辑行）：
     // 每条日志先按显示宽度切分成行（首行带 时间戳/级别 前缀），
     // 从窗口末尾向前收集逻辑行直到填满视口显示行数；
-    // 头部溢出的显示行用 scroll 跳过，保证内容底部对齐。
+    // 只保留视口能够容纳的尾部显示行。
     let end = app.logs.len() - app.log_scroll_offset.min(app.logs.len());
-    let mut window: Vec<Line<'_>> = Vec::new();
-    let mut rows = 0usize;
+    let mut window: Vec<Line<'_>> = Vec::with_capacity(vis);
     let mut idx = end;
-    while idx > 0 && rows < vis {
+    while idx > 0 && window.len() < vis {
         idx -= 1;
         let lines = build_log_lines(&app.logs[idx], width);
-        rows += lines.len();
-        window.extend(lines);
+        // 倒序收集时也倒序加入续行，整体翻转后保留每条消息的阅读顺序。
+        window.extend(lines.into_iter().rev().take(vis - window.len()));
     }
     window.reverse();
 
-    let scroll = rows.saturating_sub(vis) as u16;
-    frame.render_widget(Paragraph::new(window).scroll((scroll, 0)), inner);
+    frame.render_widget(Paragraph::new(window), inner);
 }
 
 /// 单条日志 → 若干渲染行：首行带 时间戳/级别着色 前缀，
@@ -469,26 +367,24 @@ fn build_log_lines(log: &LogLine, width: usize) -> Vec<Line<'_>> {
 
     let mut lines = Vec::new();
     let mut rest = log.message.as_str();
+    let indent = if width >= 60 { prefix_w } else { 0 };
     let mut first = true;
     loop {
         let avail = if first {
             width.saturating_sub(prefix_w).max(1)
         } else {
-            width.max(1)
+            width.saturating_sub(indent).max(1)
         };
         let (chunk, remaining) = split_at_width(rest, avail);
         if first {
             lines.push(Line::from(vec![
-                Span::styled(time.clone(), Style::default().fg(Color::DarkGray)),
+                Span::styled(time.clone(), Style::default().fg(MUTED)),
                 Span::styled(level.clone(), Style::default().fg(color)),
-                Span::styled(chunk, Style::default().fg(Color::Gray)),
+                Span::styled(chunk, Style::default().fg(TEXT)),
             ]));
             first = false;
         } else {
-            lines.push(Line::from(Span::styled(
-                chunk,
-                Style::default().fg(Color::Gray),
-            )));
+            lines.push(Line::from(vec![" ".repeat(indent).into(), chunk.fg(TEXT)]));
         }
         if remaining.is_empty() {
             break;
@@ -514,31 +410,29 @@ fn split_at_width(s: &str, max_w: usize) -> (&str, &str) {
 
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let mut spans = vec![
-        Span::styled(
-            " q 退出 ",
-            Style::default().fg(Color::Black).bg(Color::Cyan),
-        ),
-        Span::raw("  ↑↓ 滚动  PgUp/PgDn 翻页  ? 帮助 "),
+        " q ".fg(BASE).bg(ACCENT).bold(),
+        " 退出   ".fg(TEXT),
+        "↑↓".fg(ACCENT),
+        " 滚动   ".fg(TEXT),
+        "?".fg(ACCENT),
+        " 帮助".fg(TEXT),
     ];
-
-    if let Some(dir) = &app.watch_dir {
-        spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            format!("监视中 {}", dir.display()),
-            Style::default().fg(Color::Gray),
-        ));
+    if area.width >= 70 {
+        spans.push("   PgUp/PgDn".fg(ACCENT));
+        spans.push(" 翻页".fg(TEXT));
     }
-
-    if let Some(at) = app.next_schedule {
-        let remaining = (at - chrono::Local::now()).num_seconds().max(0) as u64;
-        spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            format!("下次调度 {}", format_duration(remaining)),
-            Style::default().fg(Color::Gray),
-        ));
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let hint = if let Some(at) = app.next_schedule {
+        let seconds = (at - chrono::Local::now()).num_seconds().max(0) as u64;
+        format!("下次调度 {}", format_duration(seconds))
+    } else if app.fatal.is_some() || app.last_round.is_some() {
+        "按 q 或 Esc 退出".to_owned()
+    } else if app.log_scroll_offset > 0 {
+        "End 跟随最新".to_owned()
+    } else {
+        "实时日志".to_owned()
+    };
+    frame.render_widget(Line::from(spans), area);
+    frame.render_widget(Line::from(hint).fg(MUTED).right_aligned(), area);
 }
 
 /// 帮助浮层：全屏居中的快捷键一览，`?` 切换。
@@ -549,9 +443,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let h = 10u16.min(area.height.saturating_sub(4));
     let popup = center_rect(area, w, h);
 
-    let key = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD);
+    let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let entries = [
         ("q / Esc", "退出程序"),
         ("Ctrl+C", "退出程序"),
@@ -565,20 +457,14 @@ fn render_help(frame: &mut Frame, area: Rect) {
         .map(|(k, desc)| {
             Line::from(vec![
                 Span::styled(format!("{:<12}", k), key),
-                Span::styled(*desc, Style::default().fg(Color::Gray)),
+                Span::styled(*desc, Style::default().fg(TEXT)),
             ])
         })
         .collect();
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(ACCENT))
-                .title(" 帮助 "),
-        ),
+        Paragraph::new(lines).block(panel("帮助", ACCENT).padding(Padding::new(2, 1, 1, 1))),
         popup,
     );
 }
@@ -597,22 +483,27 @@ fn center_rect(area: Rect, w: u16, h: u16) -> Rect {
 
 fn level_style(level: Level) -> (Color, &'static str) {
     match level {
-        Level::ERROR => (Color::Red, "ERRO"),
-        Level::WARN => (Color::Yellow, "WARN"),
-        Level::INFO => (Color::Green, "INFO"),
-        Level::DEBUG => (Color::Blue, "DEBG"),
-        Level::TRACE => (Color::Magenta, "TRCE"),
+        Level::ERROR => (RED, "ERRO"),
+        Level::WARN => (GOLD, "WARN"),
+        Level::INFO => (GREEN, "INFO"),
+        Level::DEBUG => (ACCENT, "DEBG"),
+        Level::TRACE => (VIOLET, "TRCE"),
     }
 }
 
-/// 按字符数截断，尾部以省略号提示（宽度安全：中文按字符计）。
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+/// 按终端列宽截断，给省略号预留一列。
+fn truncate(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
     }
-    let mut s: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    s.push('…');
-    s
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let (head, _) = split_at_width(text, width - 1);
+    if head.width() >= width {
+        return "…".into();
+    }
+    format!("{head}…")
 }
 
 /// 秒数 → "MM:SS" / "HH:MM:SS"。
@@ -629,11 +520,13 @@ pub fn format_duration(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::App;
-    use super::*;
-    use crate::tui::event::{AppEvent, FileStatus, Stage};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal as TestTerminal;
+    use tracing::Level;
+
+    use super::super::app::App;
+    use super::{build_log_lines, format_duration, render, split_at_width, truncate, LogLine};
+    use crate::tui::event::{AppEvent, FileStatus, Stage};
 
     fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
@@ -971,5 +864,52 @@ mod tests {
         // 宽面板下单行放下
         let single = build_log_lines(&log, 40);
         assert_eq!(single.len(), 1);
+    }
+    #[test]
+    fn test_render_compact_long_filename() {
+        let mut app = App::new("单次扫描", "localhost".into()).with_meta(true, 4);
+        app.handle_event(AppEvent::RoundStart { total: 4 });
+        let filename = format!("ABC-001-{}.mp4", "很长的文件名".repeat(12));
+        app.handle_event(AppEvent::FileStart {
+            filename: filename.clone(),
+        });
+        app.handle_event(AppEvent::FileStage {
+            filename,
+            stage: Stage::Normalize,
+        });
+        for (w, h) in [(50, 16), (80, 24), (120, 36)] {
+            let text = squeezed_text(&mut app, w, h);
+            for label in [
+                "预览模式",
+                "ABC-001",
+                "…",
+                "标准化演员",
+                "0/4",
+                "日志",
+                "退出",
+            ] {
+                assert!(text.contains(label), "{w}x{h} 缺少 {label}: {text}");
+            }
+        }
+    }
+    #[test]
+    fn test_render_log_scroll_keeps_position() {
+        let mut app = App::new("文件监视", "localhost".into());
+        for message in ["start", "before", "middle", "end"] {
+            app.handle_event(AppEvent::Log {
+                level: Level::INFO,
+                message: message.into(),
+            });
+        }
+        app.scroll_logs_up();
+        app.handle_event(AppEvent::Log {
+            level: Level::INFO,
+            message: "latest".into(),
+        });
+        let out = visible_text(&mut app);
+        assert!(out.contains("middle"));
+        assert!(!out.contains("[INFO]end"));
+        app.scroll_logs_bottom();
+        assert!(visible_text(&mut app).contains("latest"));
     }
 }

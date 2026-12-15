@@ -1,11 +1,13 @@
 /// TUI 应用状态机：消费 `AppEvent`，维护渲染所需的全部状态。
 /// 不含任何渲染逻辑，便于单元测试。
-use super::event::{AppEvent, FileStatus, Stage};
-use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
+
+use chrono::{DateTime, Local};
 use tracing::Level;
+
+use super::event::{AppEvent, FileStatus, Stage};
 
 /// 日志环形缓冲容量。
 const LOG_BUFFER_MAX: usize = 500;
@@ -129,6 +131,12 @@ impl App {
     pub fn handle_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::ScanStart => {
+                self.last_round = None;
+                self.next_schedule = None;
+                self.done = 0;
+                self.total = 0;
+                self.stats = Stats::default();
+                self.recent_failures.clear();
                 self.scanning = true;
                 self.scan_dirs = 0;
             }
@@ -191,6 +199,12 @@ impl App {
             } => {
                 self.round_active = false;
                 self.tasks.clear();
+                self.stats = Stats {
+                    success,
+                    skipped,
+                    failed,
+                };
+                self.done = success as usize + skipped as usize + failed as usize;
                 self.last_round = Some(RoundSummary {
                     success,
                     skipped,
@@ -215,6 +229,9 @@ impl App {
                 });
                 if self.logs.len() > LOG_BUFFER_MAX {
                     self.logs.pop_front();
+                }
+                if self.log_scroll_offset > 0 {
+                    self.log_scroll_offset = (self.log_scroll_offset + 1).min(self.logs.len() - 1);
                 }
             }
             AppEvent::Shutdown => {
@@ -287,11 +304,39 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::tui::event::AppEvent;
+    use std::path::PathBuf;
+
+    use chrono::Local;
+    use tracing::Level;
+
+    use super::{App, Stats, LOG_BUFFER_MAX, RECENT_FAILURES_MAX, SPINNER_FRAMES};
+    use crate::tui::event::{AppEvent, FileStatus, Stage};
 
     fn app() -> App {
         App::new("单次扫描", "http://localhost:8080".into())
+    }
+
+    #[test]
+    fn test_app_round_summary_restores_counts_after_missing_events() {
+        let mut app = app();
+        app.handle_event(AppEvent::RoundStart { total: 5 });
+        app.handle_event(AppEvent::RoundDone {
+            success: 2,
+            skipped: 1,
+            failed: 1,
+            interrupted: true,
+        });
+        assert_eq!(app.done, 4);
+        assert_eq!(
+            app.stats,
+            Stats {
+                success: 2,
+                skipped: 1,
+                failed: 1
+            }
+        );
+        app.handle_event(AppEvent::ScanStart);
+        assert!(app.last_round.is_none());
     }
 
     #[test]

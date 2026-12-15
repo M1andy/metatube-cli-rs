@@ -1,11 +1,14 @@
 /// HTTP client for MetaTube SDK backend API.
 /// Communicates via REST with Bearer token auth (mirrors `route/auth.go`).
-use crate::error::Error;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use tokio::sync::OnceCell;
 use tracing::{debug, error, instrument, warn};
+
+use crate::error::Error;
 
 #[derive(Debug, Deserialize)]
 struct ApiResponse<T> {
@@ -90,12 +93,14 @@ pub struct ActorSearchResult {
     pub images: Vec<String>,
 }
 
+type ActorCache = Mutex<HashMap<String, Arc<OnceCell<Option<String>>>>>;
+
 pub struct Client {
     inner: reqwest::Client,
     base_url: String,
     token: Option<String>,
     /// Per-process cache of resolved actress names (original → normalized).
-    actor_cache: Mutex<HashMap<String, String>>,
+    actor_cache: ActorCache,
 }
 
 impl Client {
@@ -247,46 +252,45 @@ impl Client {
     /// Falls back to the original name when both lookups fail.
     #[instrument(skip(self), fields(name = %name))]
     pub async fn normalize_actor_name(&self, name: &str) -> String {
-        if let Some(cached) = self.cached_actor_name(name) {
-            debug!("→ 演员标准化(缓存): {}", name);
-            return cached;
+        // 锁只保护索引；同名并发查询共享一次请求，不同演员互不阻塞。
+        let entry = {
+            let mut cache = self.actor_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.entry(name.to_owned()).or_default().clone()
+        };
+        let resolved = entry.get_or_init(|| self.resolve_actor(name)).await;
+        if let Some(canonical) = resolved {
+            return canonical.clone();
         }
+        // 未命中时允许后续重试，避免旧请求删除刚创建的新条目。
+        let mut cache = self.actor_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            cache.remove(name);
+        }
+        name.to_owned()
+    }
 
+    async fn resolve_actor(&self, name: &str) -> Option<String> {
         if let Ok(info) = self.get_gfriends_actor(name).await {
             debug!("→ 演员标准化(gfriends): {} → {}", name, info.name);
-            self.cache_actor_name(name, &info.name);
-            return info.name;
+            return Some(info.name);
         }
-
-        match self.search_actor(name).await {
-            Ok(results) if !results.is_empty() => {
-                let normalized = results[0].name.clone();
-                debug!("→ 演员标准化(SDK): {} → {}", name, normalized);
-                self.cache_actor_name(name, &normalized);
-                normalized
-            }
-            _ => {
-                warn!("→ 演员未标准化: {}, 使用原始名称", name);
-                name.to_string()
+        if let Ok(results) = self.search_actor(name).await {
+            if let Some(actor) = results.into_iter().next() {
+                debug!("→ 演员标准化(SDK): {} → {}", name, actor.name);
+                return Some(actor.name);
             }
         }
-    }
-
-    /// Cache lookup helper — never blocks, never panics on a poisoned lock.
-    fn cached_actor_name(&self, name: &str) -> Option<String> {
-        self.actor_cache.lock().ok()?.get(name).cloned()
-    }
-
-    fn cache_actor_name(&self, name: &str, normalized: &str) {
-        if let Ok(mut cache) = self.actor_cache.lock() {
-            cache.insert(name.to_string(), normalized.to_string());
-        }
+        warn!("→ 演员未标准化: {}, 使用原始名称", name);
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ActorInfo, ActorSearchResult, Client, MovieInfo, MovieSearchResult};
 
     #[test]
     fn test_urlencode() {

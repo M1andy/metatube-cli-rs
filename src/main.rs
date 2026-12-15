@@ -1,4 +1,5 @@
 mod api;
+mod archive;
 mod config;
 mod error;
 mod logging;
@@ -9,12 +10,14 @@ mod scheduler;
 mod tui;
 mod watcher;
 
-use crate::tui::event::{AppEvent, ChannelReporter, NoopReporter, Reporter};
-use config::{Config, RunMode};
 use std::io::IsTerminal;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
+
 use tracing::{info, warn};
+
+use crate::tui::event::{AppEvent, ChannelReporter, NoopReporter, Reporter};
+use config::{Config, RunMode};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -22,8 +25,10 @@ async fn main() -> anyhow::Result<()> {
     // （代价是配置加载期间的少量 warn 日志丢失，可接受）
     let config = Config::load()?;
 
-    let tui_supported =
-        !config.no_tui && std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    let tui_supported = !config.no_tui
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
 
     // TUI 初始化失败（终端不支持等）时回退纯文本模式
     let (reporter, tui_join, quit_flag) = if tui_supported {
@@ -32,23 +37,14 @@ async fn main() -> anyhow::Result<()> {
                 let (tx, rx) = mpsc::sync_channel::<AppEvent>(1024);
                 logging::init_tui(tx.clone());
                 let quit_flag = Arc::new(AtomicBool::new(false));
-                let mode_label = config.mode.label();
-                let server_url = config.server_url.clone();
-                let dry_run = config.dry_run;
-                let concurrency = config.concurrency;
+                let app = tui::app::App::new(config.mode.label(), config.server_url.clone())
+                    .with_meta(config.dry_run, config.concurrency);
                 let flag = quit_flag.clone();
                 let join = std::thread::Builder::new()
                     .name("tui-renderer".into())
-                    .spawn(move || {
-                        tui::render_loop(
-                            terminal,
-                            rx,
-                            flag,
-                            mode_label,
-                            server_url,
-                            dry_run,
-                            concurrency,
-                        )
+                    .spawn(move || tui::render_loop(terminal, rx, flag, app))
+                    .inspect_err(|_| {
+                        let _ = ratatui::try_restore();
                     })?;
                 (
                     Arc::new(ChannelReporter::new(tx)) as Arc<dyn Reporter>,
@@ -76,19 +72,20 @@ async fn main() -> anyhow::Result<()> {
         )
     };
 
-    // Startup banner（TUI 模式下进入日志面板）
-    info!("══════════════════════════════════════");
-    info!("  MetaTube 视频整理工具 v{}", env!("CARGO_PKG_VERSION"));
-    info!("══════════════════════════════════════");
-    info!("  下载目录: {}", config.jav_download.display());
-    info!("  输出目录: {}", config.jav_output.display());
-    info!("  失败目录: {}", config.jav_failed.display());
-    info!("  运行模式: {}", config.mode.label());
-    info!("  并发处理: {} 个文件", config.concurrency);
-    if config.dry_run {
-        info!("  预览模式: 是");
+    if tui_join.is_none() {
+        info!("══════════════════════════════════════");
+        info!("  MetaTube 视频整理工具 v{}", env!("CARGO_PKG_VERSION"));
+        info!("══════════════════════════════════════");
+        info!("  下载目录: {}", config.jav_download.display());
+        info!("  输出目录: {}", config.jav_output.display());
+        info!("  失败目录: {}", config.jav_failed.display());
+        info!("  运行模式: {}", config.mode.label());
+        info!("  并发处理: {} 个文件", config.concurrency);
+        if config.dry_run {
+            info!("  预览模式: 是");
+        }
+        info!("══════════════════════════════════════");
     }
-    info!("══════════════════════════════════════");
 
     // 结果统一捕获，保证任何路径（含出错）都先完成 TUI 收尾再返回
     let result = match config.mode {
