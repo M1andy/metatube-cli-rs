@@ -17,7 +17,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 croner = "2"
-notify = "8"
+notify = "9"
 notify-debouncer-mini = "0.7"
 thiserror = "2"
 chrono = "0.4"
