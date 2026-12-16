@@ -1,0 +1,52 @@
+{
+  "jasna": {
+    "exe": "",
+    "working_dir": "",
+    "device": "cuda:0",
+    "batch_size": 4,
+    "extra_args": []
+  },
+  "scan": {
+    "input_root": "",
+    "extensions": [
+      ".mp4"
+    ],
+    "min_size_mb": 0
+  },
+  "output": {
+    "suffix": "_restored",
+    "container": ".mp4"
+  },
+  "restore": {
+    "model": "ltx-8step",
+    "ltx_fast": false,
+    "ltx_seed": 200260923,
+    "ltx_large_canvas": true,
+    "ltx_auto_split_percent": 12,
+    "fp16": true,
+    "compile_basicvsrpp": true
+  },
+  "detection": {
+    "model": "rfdetr-v6",
+    "score_threshold": 0.35,
+    "max_gap": 2,
+    "min_duration": 2,
+    "scene_detection": true
+  },
+  "secondary": {
+    "method": "rtx-super-res",
+    "rtx_quality": "high"
+  },
+  "encode": {
+    "codec": "hevc",
+    "cq": 28,
+    "sharpen": 0
+  },
+  "queue": {
+    "max_attempts": 3,
+    "progress_write_sec": 3,
+    "grace_period_sec": 30,
+    "heartbeat_stale_sec": 60,
+    "poll_stop_sec": 1
+  }
+}

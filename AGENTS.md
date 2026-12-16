@@ -132,7 +132,6 @@ cargo run -- --config config.test.toml
 - `config.toml` 所有字段均为可选，解析失败时静默跳过并打印警告
 
 ### CI
-- 跨平台构建：Ubuntu、Windows、macOS
-- 运行命令：`cargo build --release` + `cargo test --release`
-- 使用 `dtolnay/rust-toolchain@stable` 获取最新稳定工具链
-- CI 不会运行 clippy/fmt，但提交前应手动执行
+- 分支推送和 PR 在 Linux、Windows、macOS（Intel 和 Apple Silicon）上检查主项目。Windows 还检查独立的 `javq/` 项目。
+- 使用 `dtolnay/rust-toolchain@stable` 获取最新稳定工具链，运行格式检查、Clippy、构建和测试。具体命令见 `CONTRIBUTING.md`。
+- 推送新标签时复用 CI，通过后发布 GitHub Release、校验清单和发布说明。

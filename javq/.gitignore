@@ -1,0 +1,6 @@
+/target/
+/config.json
+/queue.db*
+/logs/
+/*.zip
+/javq.exe

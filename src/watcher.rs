@@ -126,3 +126,72 @@ pub async fn run_watch(
     info!("已停止文件监视");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::config::{Config, RunMode};
+    use crate::tui::event::{AppEvent, FileStatus, Reporter};
+
+    use super::run_watch;
+
+    #[tokio::test]
+    async fn test_watch_processes_new_file_and_stops() {
+        struct WatchProbe(AtomicBool);
+
+        impl Reporter for WatchProbe {
+            fn emit(&self, event: AppEvent) {
+                match event {
+                    // 等监视器就绪再创建文件。A 会被作为后缀移除，无需访问服务。
+                    AppEvent::WatchReady { path } => {
+                        fs::write(path.join("A.mp4"), b"video").unwrap()
+                    }
+                    AppEvent::FileDone {
+                        filename, status, ..
+                    } => {
+                        assert_eq!(filename, "A.mp4");
+                        assert!(matches!(status, FileStatus::Failed));
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            mode: RunMode::Watch,
+            jav_download: root.path().join("in"),
+            jav_output: root.path().join("out"),
+            jav_failed: root.path().join("failed"),
+            unknown_actress_dir: "unknown".into(),
+            server_url: "http://127.0.0.1:1".into(),
+            token: None,
+            proxy: None,
+            min_size_mb: 0,
+            cron_expr: None,
+            concurrency: 1,
+            dry_run: false,
+            no_tui: true,
+            actor_name_normalization: false,
+        };
+        fs::create_dir(&config.jav_download).unwrap();
+        let probe = Arc::new(WatchProbe(AtomicBool::new(false)));
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_watch(&config, probe.clone(), &probe.0),
+        )
+        .await
+        .expect("监视器未在超时前完成处理并退出")
+        .unwrap();
+        assert!(probe.0.load(Ordering::Relaxed));
+        assert_eq!(
+            fs::read(config.jav_download.join("A.mp4")).unwrap(),
+            b"video"
+        );
+    }
+}

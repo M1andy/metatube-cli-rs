@@ -1,0 +1,14 @@
+changelog:
+  categories:
+    - title: 不兼容变更
+      labels: [breaking-change]
+    - title: 新功能
+      labels: [enhancement]
+    - title: 问题修复
+      labels: [bug]
+    - title: 文档
+      labels: [documentation]
+    - title: 依赖更新
+      labels: [dependencies]
+    - title: 其他变更
+      labels: ['*']

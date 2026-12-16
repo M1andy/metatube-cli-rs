@@ -1,0 +1,23 @@
+name: 功能建议
+description: 描述使用场景和期望行为
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题？
+      description: 请说明使用的程序、模式和当前操作步骤，使用虚构路径与文件名。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望程序怎样工作？
+      description: 可举例说明命令、配置、输入文件和预期结果。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 现有的解决办法和限制

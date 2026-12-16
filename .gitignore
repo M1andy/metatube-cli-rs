@@ -1,8 +1,13 @@
 # Rust build artifacts
 /target/
 
-# Cargo lockfile (for libraries, keep committed for binaries/end-user apps)
-# Cargo.lock
+# Local reference checkout and development tools
+/metatube-sdk-go/
+/.claude/
+/.codegraph/
+/.mimosa/
+/.zcode/
+/opencode.json
 
 # IDE & editor
 .idea/
@@ -31,7 +36,12 @@ Desktop.ini
 .env.*
 !.env.example
 *.local.toml
+/config.toml
 config.test.toml
+/config.json
+/queue.db*
+/logs/
+/javq-*.zip
 
 # Debug binaries (VS Code / Windows)
 *.pdb

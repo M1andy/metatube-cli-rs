@@ -1,24 +1,73 @@
 name: CI
+
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
-    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+    if: github.event.deleted != true
+    name: Build and test (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-latest
+            platform: macos-aarch64
+          - os: macos-15-intel
+            platform: macos-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - run: cargo fmt -- --check
-        if: runner.os == 'Linux'
-      - run: cargo clippy --locked --all-targets -- -D warnings
-        if: runner.os == 'Linux'
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo build --locked --release
       - run: cargo test --locked --release
+
+      - name: Check and build javq
+        if: runner.os == 'Windows'
+        working-directory: javq
+        shell: bash
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --release --all-targets -- -D warnings
+          cargo build --locked --release
+          cargo test --locked --release
+
+      - name: Package binaries
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp LICENSE dist/
+            cp target/release/metatube-cli-rs.exe "dist/metatube-cli-rs-$PLATFORM.exe"
+            javq/target/release/javq.exe pack --out "dist/javq-$PLATFORM.zip"
+          else
+            tar -czf "dist/metatube-cli-rs-$PLATFORM.tar.gz" README.md LICENSE -C target/release metatube-cli-rs
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
