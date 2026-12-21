@@ -24,21 +24,10 @@ fn actress_group_dir(actresses: &[String], unknown_dir: &str) -> String {
     }
 }
 
-/// Standardized filename: `{number}-{UC|C}.{ext}`, extension falls back to mp4.
-/// A trailing `-C`/`-UC` marker already present on the number is stripped
-/// first so the suffix is never duplicated.
-fn standard_filename(movie_number: &str, original_filename: &str) -> String {
-    let base = number::strip_censor_marker(movie_number);
-    let suffix = if number::is_uncensored(&base) {
-        "UC"
-    } else {
-        "C"
-    };
-    let ext = Path::new(original_filename)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4");
-    format!("{}-{}.{}", base, suffix, ext)
+/// The provider supplies only the number. Subtitle tags belong to this specific copy.
+fn standard_filename(movie_number: &str, file: &Path, tags: &str) -> String {
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    format!("{movie_number} - Original{tags}.{ext}")
 }
 
 /// 所有运行模式共用请求、进度上报和归档流程。
@@ -107,7 +96,9 @@ impl<'a> Processor<'a> {
         let client = &self.client;
         let reporter = &self.reporter;
         let config = self.config;
-        let id = number::trim(&video.filename);
+        let (source, tags) = number::source_tags(&video.path)
+            .ok_or_else(|| Error::IdExtraction(video.filename.clone()))?;
+        let id = number::trim(source);
         if id.is_empty() {
             return Err(Error::IdExtraction(video.filename.clone()).into());
         }
@@ -143,7 +134,7 @@ impl<'a> Processor<'a> {
             warn!("⚠ {} — 未找到演员，归入未知演员目录", movie_number);
         }
 
-        let new_filename = standard_filename(&movie_number, &video.filename);
+        let new_filename = standard_filename(&movie_number, &video.path, &tags);
         let actress_dir = actress_group_dir(&actresses, &config.unknown_actress_dir);
         for part in [&movie_number, &actress_dir] {
             anyhow::ensure!(
@@ -270,41 +261,32 @@ mod tests {
     }
 
     #[test]
-    fn test_standard_filename_censored() {
+    fn test_standard_filename_preserves_explicit_markers_only() {
+        let filename = |number: &str, input: &str| {
+            let file = std::path::Path::new(input);
+            let (_, tags) = crate::number::source_tags(file).unwrap();
+            standard_filename(&crate::number::strip_censor_marker(number), file, &tags)
+        };
+        for (input, expected) in [
+            ("ABC-123.mp4", "ABC-123 - Original.mp4"),
+            ("ABC-123-c.mp4", "ABC-123 - Original-C.mp4"),
+            ("ABC-123_uc.mkv", "ABC-123 - Original-UC.mkv"),
+            ("ABC-123-C-CD2.mp4", "ABC-123 - Original-C - Part 2.mp4"),
+            (
+                "ABC-123 - Original-UC - Part 1.mp4",
+                "ABC-123 - Original-UC - Part 1.mp4",
+            ),
+            ("ABC-123 (1).mp4", "ABC-123 - Original Copy B.mp4"),
+        ] {
+            assert_eq!(filename("ABC-123-UC", input), expected);
+        }
         assert_eq!(
-            standard_filename("SSIS-123", "ssis00123.mp4"),
-            "SSIS-123-C.mp4"
+            filename("FC2-PPV-1234567", "FC2PPV-1234567-1.mp4"),
+            "FC2-PPV-1234567 - Original - Part 1.mp4"
         );
-    }
-
-    #[test]
-    fn test_standard_filename_uncensored() {
         assert_eq!(
-            standard_filename("HEYZO-1789", "heyzo-1789.wmv"),
-            "HEYZO-1789-UC.wmv"
-        );
-    }
-
-    #[test]
-    fn test_standard_filename_no_extension() {
-        assert_eq!(standard_filename("ABP-030", "ABP-030"), "ABP-030-C.mp4");
-    }
-
-    #[test]
-    fn test_standard_filename_strips_existing_c_marker() {
-        assert_eq!(standard_filename("SSIS-123-C", "x.mp4"), "SSIS-123-C.mp4");
-    }
-
-    #[test]
-    fn test_standard_filename_strips_existing_uc_marker() {
-        assert_eq!(standard_filename("SSIS-123-UC", "x.mp4"), "SSIS-123-C.mp4");
-    }
-
-    #[test]
-    fn test_standard_filename_uncensored_idempotent() {
-        assert_eq!(
-            standard_filename("HEYZO-1789-UC", "x.mp4"),
-            "HEYZO-1789-UC.mp4"
+            filename("HEYZO-1789", "heyzo-1789.wmv"),
+            "HEYZO-1789 - Original.wmv"
         );
     }
 }

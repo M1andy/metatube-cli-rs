@@ -22,11 +22,67 @@ static FC2_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?i)\s*(FC2[-_]?PPV)[-_]").unwrap());
 static SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)([-_](c|uc|ch|cd\d{1,2})|hhb\d*|ch|A|B|C|D)\s*$").unwrap());
+#[cfg(test)]
 static UNCENSORED_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?i)(\d{4,6}[-_]\d{2,3}|(cz|gedo|k|n|kb|se)\d{2,4}|(heyzo|xxx-av|heydouga|kin8)[-_].+)|([hc]0930|h4610|av9898|1000giri)[-_][a-z\d]+$").unwrap()
 });
 static CENSOR_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[-_](uc|c)$").unwrap());
+
+/// Read tags before trim() drops them. A bare numeric suffix denotes a part
+/// only for the legacy FC2PPV layout (other numbers can contain multiple dashes).
+pub fn source_tags(file: &std::path::Path) -> Option<(&str, String)> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:[-_.](?<marker>uc|c)|",
+            r"(?: - |[-_. ])(?:cd|part)[-_. ]?(?<part>[1-9]\d*)|",
+            r" (?<copy>Copy [A-Z]|\(1\))| - Original)$"
+        ))
+        .unwrap()
+    });
+    static FC2_PART: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^FC2-?PPV-\d+-(?<part>[1-9]\d?)$").unwrap());
+    let mut stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut marker = String::new();
+    let mut copy = String::new();
+    let mut part = String::new();
+    while let Some(m) = TAG.captures(stem) {
+        if let Some(tag) = m.name("marker") {
+            let next = format!("-{}", tag.as_str().to_ascii_uppercase());
+            if !marker.is_empty() && marker != next {
+                return None;
+            }
+            marker = next;
+        } else if let Some(n) = m.name("part") {
+            if !part.is_empty() {
+                return None;
+            }
+            part = format!(" - Part {}", n.as_str());
+        } else if let Some(c) = m.name("copy") {
+            if !copy.is_empty() {
+                return None;
+            }
+            let label = if c.as_str() == "(1)" {
+                'B'
+            } else {
+                c.as_str().chars().last()?.to_ascii_uppercase()
+            };
+            copy = format!(" Copy {label}");
+        }
+        stem = &stem[..m.get(0).unwrap().start()];
+    }
+    if let Some(m) = FC2_PART.captures(stem) {
+        if !part.is_empty() {
+            return None;
+        }
+        part = format!(" - Part {}", &m["part"]);
+        stem = &stem[..m.name("part").unwrap().start() - 1];
+    }
+    Some((stem, format!("{marker}{copy}{part}")))
+}
 
 /// Extracts a JAV movie ID from a raw filename string.
 /// Ported from `number.Trim()` in common/number/number.go.
@@ -69,6 +125,7 @@ pub fn trim(s: &str) -> String {
 
 /// Returns true if the number pattern belongs to an uncensored movie studio.
 /// Ported from `number.IsUncensored()` in common/number/number.go.
+#[cfg(test)]
 pub fn is_uncensored(s: &str) -> bool {
     UNCENSORED_RE.is_match(s)
 }
