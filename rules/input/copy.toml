@@ -1,0 +1,11 @@
+[[rules]]
+name = "copy"
+type = "regex"
+pattern = ' Copy (?<copy>[A-Z])$'
+capture = { copy = "uppercase" }
+
+[[rules]]
+name = "windows_copy"
+type = "suffix_literal"
+values = [" (1)"]
+set = { copy = "B" }

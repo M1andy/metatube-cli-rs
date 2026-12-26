@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use crate::api::Client;
 use crate::archive;
 use crate::config::{Config, RunMode};
 use crate::error::Error;
+use crate::naming;
 use crate::number;
 use crate::scanner::{scan, VideoFile};
 use crate::tui::event::{failure_reason, AppEvent, FileStatus, Reporter, Stage};
@@ -22,12 +23,6 @@ fn actress_group_dir(actresses: &[String], unknown_dir: &str) -> String {
     } else {
         actresses.join(",")
     }
-}
-
-/// The provider supplies only the number. Subtitle tags belong to this specific copy.
-fn standard_filename(movie_number: &str, file: &Path, tags: &str) -> String {
-    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
-    format!("{movie_number} - Original{tags}.{ext}")
 }
 
 /// 所有运行模式共用请求、进度上报和归档流程。
@@ -57,7 +52,26 @@ impl<'a> Processor<'a> {
         self.reporter.emit(AppEvent::FileStart {
             filename: filename.clone(),
         });
-        let result = std::panic::AssertUnwindSafe(self.organize(&video))
+        let source = match naming::parse(&video.path) {
+            Ok(source) => source,
+            Err(err) => {
+                warn!("{filename} 解析失败，保留源文件: {err:#}");
+                self.reporter.emit(AppEvent::FileDone {
+                    filename,
+                    status: FileStatus::Skipped,
+                    reason: Some(failure_reason(&err)),
+                });
+                return FileStatus::Skipped;
+            }
+        };
+        let label = source.label();
+        self.reporter.emit(AppEvent::FileAttributes {
+            filename: filename.clone(),
+            label: label.to_owned(),
+        });
+        info!("{filename} [{}] 搜索番号 {}", label, source.search_number);
+        debug!("命中规则: {:?}", source.matched_rules);
+        let result = std::panic::AssertUnwindSafe(self.organize(&video, &source))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("文件处理任务异常")));
@@ -79,7 +93,13 @@ impl<'a> Processor<'a> {
             Err(err) => {
                 error!("✗ {filename} 处理失败: {err:#}");
                 if !self.config.dry_run && self.config.mode != RunMode::Watch {
-                    archive::record_failure(self.config.jav_failed.clone(), &video, err).await;
+                    archive::record_failure(
+                        self.config.jav_failed.clone(),
+                        &video,
+                        &source.search_number,
+                        err,
+                    )
+                    .await;
                 }
                 FileStatus::Failed
             }
@@ -92,23 +112,24 @@ impl<'a> Processor<'a> {
         status
     }
 
-    async fn organize(&self, video: &VideoFile) -> anyhow::Result<PathBuf> {
+    async fn organize(
+        &self,
+        video: &VideoFile,
+        source: &naming::Source,
+    ) -> anyhow::Result<PathBuf> {
         let client = &self.client;
         let reporter = &self.reporter;
         let config = self.config;
-        let (source, tags) = number::source_tags(&video.path)
-            .ok_or_else(|| Error::IdExtraction(video.filename.clone()))?;
-        let id = number::trim(source);
+        let id = &source.search_number;
         if id.is_empty() {
             return Err(Error::IdExtraction(video.filename.clone()).into());
         }
-        debug!("→ 识别番号 \"{}\" ← \"{}\"", id, video.filename);
 
         reporter.emit(AppEvent::FileStage {
             filename: video.filename.clone(),
             stage: Stage::Search,
         });
-        let search_result = client.search_movie(&id).await?;
+        let search_result = client.search_movie(id).await?;
         debug!(
             "→ 找到: {} ({}) 来源: {}",
             search_result.number, search_result.title, search_result.provider
@@ -134,20 +155,14 @@ impl<'a> Processor<'a> {
             warn!("⚠ {} — 未找到演员，归入未知演员目录", movie_number);
         }
 
-        let new_filename = standard_filename(&movie_number, &video.path, &tags);
         let actress_dir = actress_group_dir(&actresses, &config.unknown_actress_dir);
-        for part in [&movie_number, &actress_dir] {
-            anyhow::ensure!(
-                !part.trim().is_empty()
-                    && !matches!(part.as_str(), "." | "..")
-                    && !part.contains(['/', '\\', ':']),
-                "归档目录名无效: {part}"
-            );
-        }
-        let mut dest = config.jav_output.clone();
-        dest.push(&actress_dir);
-        dest.push(&movie_number);
-        dest.push(&new_filename);
+        let dest = naming::destination(
+            &config.jav_output,
+            &actress_dir,
+            &movie_number,
+            &video.path,
+            source,
+        )?;
 
         if config.dry_run {
             return Ok(dest);
@@ -238,7 +253,7 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{actress_group_dir, standard_filename};
+    use super::actress_group_dir;
 
     #[test]
     fn test_actress_group_dir_single() {
@@ -258,35 +273,5 @@ mod tests {
     #[test]
     fn test_actress_group_dir_empty_falls_back_to_unknown() {
         assert_eq!(actress_group_dir(&[], "1-未知演员"), "1-未知演员");
-    }
-
-    #[test]
-    fn test_standard_filename_preserves_explicit_markers_only() {
-        let filename = |number: &str, input: &str| {
-            let file = std::path::Path::new(input);
-            let (_, tags) = crate::number::source_tags(file).unwrap();
-            standard_filename(&crate::number::strip_censor_marker(number), file, &tags)
-        };
-        for (input, expected) in [
-            ("ABC-123.mp4", "ABC-123 - Original.mp4"),
-            ("ABC-123-c.mp4", "ABC-123 - Original-C.mp4"),
-            ("ABC-123_uc.mkv", "ABC-123 - Original-UC.mkv"),
-            ("ABC-123-C-CD2.mp4", "ABC-123 - Original-C - Part 2.mp4"),
-            (
-                "ABC-123 - Original-UC - Part 1.mp4",
-                "ABC-123 - Original-UC - Part 1.mp4",
-            ),
-            ("ABC-123 (1).mp4", "ABC-123 - Original Copy B.mp4"),
-        ] {
-            assert_eq!(filename("ABC-123-UC", input), expected);
-        }
-        assert_eq!(
-            filename("FC2-PPV-1234567", "FC2PPV-1234567-1.mp4"),
-            "FC2-PPV-1234567 - Original - Part 1.mp4"
-        );
-        assert_eq!(
-            filename("HEYZO-1789", "heyzo-1789.wmv"),
-            "HEYZO-1789 - Original.wmv"
-        );
     }
 }

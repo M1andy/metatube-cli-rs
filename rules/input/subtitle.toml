@@ -1,0 +1,5 @@
+[[rules]]
+name = "subtitle"
+type = "suffix"
+values = ["C"]
+set = { subtitled = true }

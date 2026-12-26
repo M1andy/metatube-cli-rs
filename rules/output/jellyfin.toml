@@ -1,0 +1,21 @@
+[output]
+directory = "{actors}/{number}"
+filename = "{number} - {version}{subtitle}{copy}{part}.{ext}"
+
+[components.version]
+field = "decoded"
+true_value = "Restored"
+false_value = "Original"
+
+[components.subtitle]
+field = "subtitled"
+true_value = "-C"
+false_value = ""
+
+[components.copy]
+field = "copy"
+format = " Copy {value}"
+
+[components.part]
+field = "part"
+format = " - Part {value}"

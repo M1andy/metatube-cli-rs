@@ -11,7 +11,7 @@ cargo build --locked --release
 cargo run --locked --release -- --jav-download ./downloads --jav-output ./library --dry-run
 ```
 
-`--dry-run` 仍会向服务查询元数据。它只预览下载目录中的文件，不会回迁失败文件或写入归档。默认跳过小于 300 MiB 的文件，可用 `--min-size-mb` 调整。
+`--dry-run` 仍会向服务查询元数据。它只预览下载目录中的文件，不会回迁失败文件或写入归档。默认不限制视频大小。要沿用原来的 300 MiB 门槛，可设置 `--min-size-mb 300`。
 
 ## 配置
 
@@ -23,7 +23,7 @@ jav_output = "./library"
 jav_failed = "./failed"
 server_url = "http://localhost:8080"
 mode = "once"
-min_size_mb = 300
+min_size_mb = 0
 concurrency = 4
 actor_name_normalization = true
 unknown_actress_dir = "1-未知演员"
@@ -37,9 +37,42 @@ unknown_actress_dir = "1-未知演员"
 
 `concurrency` 设置同时处理的文件数，最小值为 1。扫描和监视会跳过下载目录下的输出和失败子目录。建议三个目录互相独立。
 
+## 版本识别与 Jellyfin 命名
+
+下载目录中受支持的视频默认全部入队，包括已命名的 `Original`、`Restored` 和旧版 `_restored` 文件。程序从文件名末尾逐个提取标记，用剩余部分搜索番号。界面和日志显示源文件标注的属性，程序不会检测视频内容。影片详情提供标准番号和演员，API 番号上的 `-C` 或 `-UC` 不会改变本地属性。
+
+| 输入 | 界面和日志 | 归档文件 |
+| --- | --- | --- |
+| `ABC-123.mp4` | 无标记 | `ABC-123 - Original.mp4` |
+| `ABC-123-C.mp4` | 有字幕 | `ABC-123 - Original-C.mp4` |
+| `ABC-123-LTX.mp4`、`ABC-123_restored.mp4` | 已解码 | `ABC-123 - Restored.mp4` |
+| `ABC-123-UC.mp4`、`ABC-123-C-LTX.mp4`、`ABC-123-C_restored.mp4` | 已解码+有字幕 | `ABC-123 - Restored-C.mp4` |
+| `ABC-123-LTX-C Copy B-CD2.mp4` | 已解码+有字幕 | `ABC-123 - Restored-C Copy B - Part 2.mp4` |
+
+字幕和解码标记可以叠加，顺序不限。分段或副本编号有冲突时跳过并保留源文件。例如 `-CD1-Part2` 会被跳过，`-CD1-Part1` 只生成一个 ` - Part 1`。未识别的末尾标记会停止向左提取。
+
+### 编译内置规则
+
+`build.rs` 在构建时收集 [输入规则](rules/input) 和 [输出模板](rules/output/jellyfin.toml)，校验后嵌入程序。发布时只需分发可执行文件。运行时不读取 `rules/`。修改、增删规则后执行 `cargo build --locked --release`，再用新程序的 `--dry-run` 检查归档路径。
+
+例如要将 `-XYZ` 也标为已解码，新增 `rules/input/xyz.toml`，写入以下内容。
+
+```toml
+[[rules]]
+name = "decoded_xyz"
+type = "suffix"
+values = ["XYZ"]
+set = { decoded = true }
+```
+
+- `suffix` 接受 `-`、`_`、`.` 分隔符，`suffix_literal` 包含分隔符原文，`regex` 使用带命名组的正则。默认忽略大小写，匹配文件名去掉扩展名后的末尾。
+- 规则名必须唯一。`priority` 默认为 0，数值越大越先匹配。同优先级按文件名和文件内声明顺序匹配。默认每次剥离一个后缀，再从头匹配。`consume = false` 表示保留匹配内容并停止提取，`enabled = false` 可禁用一条规则。
+- `set` 设置布尔值、文本或非负整数，`capture` 支持 `integer`、`uppercase` 和 `text`。正则中的 `keep` 组指定保留到哪个位置，示例见 [FC2 分段规则](rules/input/part.toml)。
+- `rules/output/` 保留一个 TOML 文件。目录和文件名模板可引用 `{actors}`、`{number}`、`{ext}` 和组件名。布尔组件使用 `true_value`、`false_value`，文本或数字组件使用含 `{value}` 的 `format` 和可选的 `empty`。新增自定义属性后，可添加同名或不同名组件并在模板中引用。
+
 ## 归档与失败处理
 
-- 文件路径形如 `library/演员甲,演员乙/ABC-123/ABC-123 - Original-C.mp4`。沿用原文件的 `-C`（有字幕）或 `-UC`（有字幕且无码），未标记的文件保持未标记。保留 `Copy B`、` - Part 1` 等副本和分段，跳过 `Restored` 与旧版修复文件。无演员信息时归入 `1-未知演员`。
+- 文件路径形如 `library/演员甲,演员乙/ABC-123/ABC-123 - Original-C.mp4`。无演员信息时归入 `1-未知演员`。
 - 目标同名文件已经存在时跳过，源文件留在原处。同卷优先使用硬链接后移除源文件，跨卷复制完成并同步后才移除源文件。
 - 单次和定时模式把失败视频与 `failed_reason.txt` 放入失败目录。后续正式扫描会尝试回迁可重试文件，同名冲突时保留待重试文件。监视模式记录错误并保留源文件。
 

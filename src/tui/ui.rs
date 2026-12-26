@@ -231,11 +231,18 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
     let width = inner.width as usize;
     let visible = inner.height as usize;
+    // 窄窗口给文件名保留至少 8 列，属性和阶段移到下一行。
+    let stacked = app.tasks.iter().take(TASKS_VISIBLE_MAX).any(|task| {
+        let label = task.attributes.as_deref().unwrap_or_default();
+        width < 8 + 4 + label.width() + Stage::Normalize.label().width()
+    });
+    let rows = if stacked { 2 } else { 1 };
+    let overflow = app.tasks.len() > visible / rows;
     let shown = app
         .tasks
         .len()
         .min(TASKS_VISIBLE_MAX)
-        .min(visible - usize::from(app.tasks.len() > visible));
+        .min(visible.saturating_sub(usize::from(overflow)) / rows);
     let mut lines = Vec::with_capacity(visible);
     for task in app.tasks.iter().take(shown) {
         let stage = task.stage.map(Stage::label).unwrap_or("识别番号");
@@ -245,14 +252,27 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
             Some(Stage::Move) => GREEN,
             _ => ACCENT,
         };
-        let name = truncate(&task.filename, width.saturating_sub(stage.width() + 4));
-        let gap = width.saturating_sub(name.width() + stage.width() + 2);
-        lines.push(Line::from(vec![
+        let label = task.attributes.as_deref().unwrap_or_default();
+        let name_width = if stacked {
+            width.saturating_sub(2)
+        } else {
+            width.saturating_sub(stage.width() + label.width() + 4)
+        };
+        let name = truncate(&task.filename, name_width);
+        let mut line = Line::from(vec![
             format!("{} ", app.spinner_frame()).fg(color),
             name.fg(TEXT),
-            " ".repeat(gap).into(),
-            stage.fg(color),
-        ]));
+        ]);
+        if stacked {
+            lines.push(line);
+            line = Line::from("  ");
+        }
+        let gap = width.saturating_sub(line.width() + label.width() + stage.width() + 1);
+        line.push_span(" ".repeat(gap));
+        line.push_span(label.fg(MUTED));
+        line.push_span(" ");
+        line.push_span(stage.fg(color));
+        lines.push(line);
     }
     if app.tasks.len() > shown {
         lines.push(Line::from(format!("… 还有 {} 个任务", app.tasks.len() - shown)).fg(MUTED));
@@ -866,12 +886,51 @@ mod tests {
         assert_eq!(single.len(), 1);
     }
     #[test]
+    fn test_render_file_attributes() {
+        let mut app = App::new("单次扫描", "localhost".into());
+        let cases = [
+            ("ABC-123-C-LTX.mp4", "已解码+有字幕"),
+            ("ABC-123-C_restored.mp4", "已解码+有字幕"),
+            ("ABC-123_restored.mp4", "已解码"),
+            ("ABC-123-C.mp4", "有字幕"),
+            ("ABC-123.mp4", "无标记"),
+        ];
+        app.handle_event(AppEvent::RoundStart { total: cases.len() });
+        for (filename, label) in cases {
+            app.handle_event(AppEvent::FileStart {
+                filename: filename.into(),
+            });
+            app.handle_event(AppEvent::FileAttributes {
+                filename: filename.into(),
+                label: label.into(),
+            });
+        }
+        let out = visible_text(&mut app);
+        for (filename, label) in cases {
+            assert!(out.contains(&format!("{filename}{label}识别番号")), "{out}");
+        }
+        let compact = squeezed_text(&mut app, 50, 16);
+        for text in [
+            "ABC-123-C-LTX.mp4",
+            "已解码+有字幕",
+            "识别番号",
+            "还有4个任务",
+        ] {
+            assert!(compact.contains(text), "{compact}");
+        }
+    }
+
+    #[test]
     fn test_render_compact_long_filename() {
         let mut app = App::new("单次扫描", "localhost".into()).with_meta(true, 4);
         app.handle_event(AppEvent::RoundStart { total: 4 });
         let filename = format!("ABC-001-{}.mp4", "很长的文件名".repeat(12));
         app.handle_event(AppEvent::FileStart {
             filename: filename.clone(),
+        });
+        app.handle_event(AppEvent::FileAttributes {
+            filename: filename.clone(),
+            label: "已解码+有字幕".into(),
         });
         app.handle_event(AppEvent::FileStage {
             filename,
@@ -883,6 +942,7 @@ mod tests {
                 "预览模式",
                 "ABC-001",
                 "…",
+                "已解码+有字幕",
                 "标准化演员",
                 "0/4",
                 "日志",

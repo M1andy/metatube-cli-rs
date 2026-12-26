@@ -1,0 +1,17 @@
+# 已归档的文件再次入队时，先剥离副本、分段和字幕，再识别版本。
+[[rules]]
+name = "original"
+type = "suffix_literal"
+values = [" - Original"]
+
+[[rules]]
+name = "restored"
+type = "suffix_literal"
+values = [" - Restored", "_restored", "_restored-extra"]
+set = { decoded = true }
+
+# 只在已还原文件上识别旧版的数字尾缀，保留版本部分继续解析。
+[[rules]]
+name = "restored_index"
+type = "regex"
+pattern = '(?<keep>_restored(?:-extra)?| - restored(?:-u?c)?(?: copy [a-z])?(?: - part \d+)?)_\d+$'

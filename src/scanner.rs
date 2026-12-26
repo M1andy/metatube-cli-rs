@@ -9,26 +9,11 @@ pub(crate) const VIDEO_EXTENSIONS: &[&str] =
     &["mp4", "mkv", "avi", "wmv", "flv", "ts", "mov", "webm"];
 
 pub fn is_video(path: &Path) -> bool {
-    static FINISHED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:_restored(?:-extra)?| - restored(?:-u?c)?(?: copy [a-z])?(?: - part \d+)?)(?:_\d+)?$").unwrap()
-    });
-    if path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| FINISHED.is_match(s))
-    {
-        return false;
-    }
-    let video = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         VIDEO_EXTENSIONS
             .iter()
             .any(|ext| e.eq_ignore_ascii_case(ext))
-    });
-    if video && crate::number::source_tags(path).is_none() {
-        warn!("字幕或分段标记冲突，保留源文件 {}", path.display());
-        return false;
-    }
-    video
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scan_ignores_finished_versions() {
+    async fn test_scan_queues_all_versions_before_parsing() {
         let dir = tempfile::tempdir().unwrap();
         for name in [
             "ABC-123 - Original-C.mp4",
@@ -136,8 +121,7 @@ mod tests {
         }
         make_file(dir.path(), "ABC-123-C-UC.mp4", 8);
         let files = scan(dir.path(), &[], 0, noop_reporter()).await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].filename, "ABC-123 - Original-C.mp4");
+        assert_eq!(files.len(), 6);
     }
 
     #[test]

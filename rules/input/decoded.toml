@@ -1,0 +1,11 @@
+[[rules]]
+name = "uc"
+type = "suffix"
+values = ["UC"]
+set = { decoded = true, subtitled = true }
+
+[[rules]]
+name = "ltx"
+type = "suffix"
+values = ["LTX"]
+set = { decoded = true }

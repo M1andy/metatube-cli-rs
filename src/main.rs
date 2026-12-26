@@ -3,6 +3,7 @@ mod archive;
 mod config;
 mod error;
 mod logging;
+mod naming;
 mod number;
 mod processor;
 mod scanner;

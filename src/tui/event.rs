@@ -49,6 +49,10 @@ pub enum AppEvent {
     FileStart {
         filename: String,
     },
+    FileAttributes {
+        filename: String,
+        label: String,
+    },
     FileStage {
         filename: String,
         stage: Stage,

@@ -1,12 +1,23 @@
 use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn cli(root: &Path) -> Command {
+    let mut command = cli_with_server(root, "http://127.0.0.1:1");
+    command.args(["--min-size-mb", "0"]);
+    command
+}
+
+fn cli_with_server(root: &Path, server_url: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_metatube-cli-rs"));
     command
         .current_dir(root)
         .env_remove("PROXY")
+        .env_remove("TOKEN")
+        .env_remove("MIN_SIZE_MB")
         .env("RUST_LOG", "info")
         .args([
             "--mode",
@@ -20,12 +31,145 @@ fn cli(root: &Path) -> Command {
             "out",
             "--jav-failed",
             "failed",
-            "--min-size-mb",
-            "0",
             "--server-url",
-            "http://127.0.0.1:1",
+            server_url,
         ]);
     command
+}
+
+// 只接受已剥离版本标记的番号。详情自带 -UC，用于确认服务端标记不会覆盖本地属性。
+fn serve_movie(mut stream: TcpStream) {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut lines = BufReader::new(&stream).lines();
+    let request = lines.next().unwrap().unwrap();
+    for line in lines {
+        if line.unwrap().is_empty() {
+            break;
+        }
+    }
+    let movie = r#"{"id":"1","number":"ABC-123-UC","title":"Test","provider":"local","homepage":"","actors":["演员甲"]}"#;
+    let body = match request.split_whitespace().nth(1) {
+        Some("/v1/movies/search?q=ABC-123&fallback=true") => format!(r#"{{"data":[{movie}]}}"#),
+        Some("/v1/movies/local/1?lazy=false") => format!(r#"{{"data":{movie}}}"#),
+        _ => r#"{"error":{"code":400,"message":"unexpected request"}}"#.to_owned(),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).unwrap();
+}
+
+fn run_with_movie(root: &Path, dry_run: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut command = cli_with_server(root, &format!("http://{}", listener.local_addr().unwrap()));
+    command.arg("--no-actor-name-normalization");
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    let log = root.join("cli.log");
+    let mut child = command
+        .stdout(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("CLI 超时：{}", fs::read_to_string(&log).unwrap());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => serve_movie(stream),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let stdout = fs::read_to_string(log).unwrap();
+    assert!(child.wait().unwrap().success(), "{stdout}");
+    stdout
+}
+
+#[test]
+fn test_organize_embedded_rules_preview_and_collision() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("in");
+    fs::create_dir(&input).unwrap();
+    let cases = [
+        (
+            "ABC-123-C-LTX.mp4",
+            "已解码+有字幕",
+            "ABC-123 - Restored-C.mp4",
+        ),
+        (
+            "ABC-123-C_restored.mp4",
+            "已解码+有字幕",
+            "ABC-123 - Restored-C.mp4",
+        ),
+        ("ABC-123_restored.mp4", "已解码", "ABC-123 - Restored.mp4"),
+    ];
+    for (name, _, _) in cases {
+        fs::write(input.join(name), name).unwrap();
+    }
+    let preview = run_with_movie(root.path(), true);
+    for (name, label, target) in cases {
+        assert!(
+            preview.lines().any(|line| line.contains(name)
+                && line.contains(label)
+                && (label != "已解码" || !line.contains("有字幕"))),
+            "{preview}"
+        );
+        assert!(
+            preview
+                .lines()
+                .any(|line| line.contains(name) && line.contains(target)),
+            "{preview}"
+        );
+        assert!(input.join(name).exists());
+    }
+    assert!(!root.path().join("out").exists());
+    let stdout = run_with_movie(root.path(), false);
+    let dir = root.path().join("out/演员甲/ABC-123");
+    assert_eq!(
+        fs::read_to_string(dir.join(cases[2].2)).unwrap(),
+        cases[2].0
+    );
+    assert!(!input.join(cases[2].0).exists());
+    // 并发归档时允许任一来源先到，但两个文件的内容都必须保留。
+    let winner = fs::read_to_string(dir.join(cases[0].2)).unwrap();
+    assert!(winner == cases[0].0 || winner == cases[1].0, "{stdout}");
+    for (name, _, _) in &cases[..2] {
+        if *name == winner {
+            assert!(!input.join(name).exists());
+        } else {
+            assert_eq!(fs::read_to_string(input.join(name)).unwrap(), *name);
+        }
+    }
+    assert!(!root.path().join("rules").exists());
+}
+
+#[test]
+fn test_organize_conflicting_parts_leave_source_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("in");
+    fs::create_dir(&input).unwrap();
+    let video = input.join("ABC-123-CD1-Part2.mp4");
+    fs::write(&video, b"original").unwrap();
+    let stdout = run_with_movie(root.path(), false);
+    assert!(stdout.contains("找到 1 个视频文件"), "{stdout}");
+    assert!(stdout.contains("1 跳过"), "{stdout}");
+    assert_eq!(fs::read(video).unwrap(), b"original");
+    assert!(!root.path().join("out").exists());
+    assert!(!root.path().join("failed").exists());
 }
 
 fn retry_fixture() -> tempfile::TempDir {

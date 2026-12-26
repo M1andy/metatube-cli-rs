@@ -54,7 +54,7 @@ struct RawConfig {
     #[arg(long, env = "TOKEN")]
     token: Option<String>,
 
-    /// Minimum file size in MB (default 300)
+    /// Minimum file size in MiB (default 0)
     #[arg(long, env = "MIN_SIZE_MB")]
     min_size_mb: Option<u64>,
 
@@ -236,7 +236,7 @@ impl Config {
             min_size_mb: raw
                 .min_size_mb
                 .or_else(|| file.as_ref().and_then(|f| f.min_size_mb))
-                .unwrap_or(300),
+                .unwrap_or(0),
             cron_expr,
             concurrency,
             dry_run: raw.dry_run || file.as_ref().and_then(|f| f.dry_run).unwrap_or(false),

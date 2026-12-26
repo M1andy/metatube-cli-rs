@@ -27,6 +27,7 @@ pub const TASKS_VISIBLE_MAX: usize = 8;
 #[derive(Debug)]
 pub struct TaskState {
     pub filename: String,
+    pub attributes: Option<String>,
     pub stage: Option<Stage>,
 }
 
@@ -158,8 +159,18 @@ impl App {
             AppEvent::FileStart { filename } => {
                 self.tasks.push(TaskState {
                     filename,
+                    attributes: None,
                     stage: None,
                 });
+            }
+            AppEvent::FileAttributes { filename, label } => {
+                if let Some(task) = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.filename == filename && t.attributes.is_none())
+                {
+                    task.attributes = Some(label);
+                }
             }
             AppEvent::FileStage { filename, stage } => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.filename == filename) {

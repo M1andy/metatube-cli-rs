@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::error::Error;
-use crate::number;
 use crate::scanner::{is_video, VideoFile};
 
 pub async fn move_video(source: PathBuf, destination: PathBuf) -> anyhow::Result<PathBuf> {
@@ -19,9 +18,13 @@ pub async fn move_video(source: PathBuf, destination: PathBuf) -> anyhow::Result
     .await?
 }
 
-pub async fn record_failure(failed_dir: PathBuf, video: &VideoFile, cause: &anyhow::Error) {
-    let id = number::trim(&video.filename);
-    let number = (!id.is_empty()).then_some(id);
+pub async fn record_failure(
+    failed_dir: PathBuf,
+    video: &VideoFile,
+    id: &str,
+    cause: &anyhow::Error,
+) {
+    let number = (!id.is_empty()).then(|| id.to_owned());
     let subdir = make_subdir_name(&video.filename, number.as_deref());
     let path = video.path.clone();
     let record = FailedRecord {
