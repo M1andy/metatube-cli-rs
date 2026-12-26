@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
                 let (tx, rx) = mpsc::sync_channel::<AppEvent>(1024);
                 logging::init_tui(tx.clone());
                 let quit_flag = Arc::new(AtomicBool::new(false));
-                let app = tui::app::App::new(config.mode.label(), config.server_url.clone())
+                let app = tui::app::App::new(config.mode.clone(), config.server_url.clone())
                     .with_meta(config.dry_run, config.concurrency);
                 let flag = quit_flag.clone();
                 let join = std::thread::Builder::new()
@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     let tui_active = tui_join.is_some();
     if tui_active {
         if config.mode == RunMode::Once {
-            // once 模式：完成后保持界面（汇总 + 日志可滚动），等用户手动按 q/Esc 退出；
+            // once 模式完成后保持界面，等用户按 q 退出。
             // 启动失败时把错误送入界面，避免用户面对无提示的空白等待
             if let Err(e) = &result {
                 reporter.emit(AppEvent::Fatal {

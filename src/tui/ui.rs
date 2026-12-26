@@ -1,292 +1,321 @@
-//! 响应式终端布局。宽度按终端列数计算，为进度和任务阶段预留位置。
-use ratatui::layout::{Constraint, Layout, Margin, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+//! 与 javq 一致的终端配色、焦点和页面布局。
+use ratatui::layout::{Margin, Rect};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
 use tracing::Level;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, LogLine, TASKS_VISIBLE_MAX};
+use super::app::{App, LogLine, Status, TaskState};
 use super::event::Stage;
+use super::input::{Panel, Screen, PANELS};
 
-const BASE: Color = Color::Rgb(15, 21, 33);
-const PANEL: Color = Color::Rgb(22, 31, 46);
-const BORDER: Color = Color::Rgb(65, 84, 110);
-const TEXT: Color = Color::Rgb(226, 234, 248);
-const MUTED: Color = Color::Rgb(154, 172, 198);
-const ACCENT: Color = Color::Rgb(102, 213, 240);
-const GREEN: Color = Color::Rgb(96, 224, 178);
-const GOLD: Color = Color::Rgb(251, 199, 107);
-const RED: Color = Color::Rgb(255, 135, 147);
-const VIOLET: Color = Color::Rgb(187, 168, 255);
+mod records;
 
-pub const MIN_WIDTH: u16 = 50;
-pub const MIN_HEIGHT: u16 = 16;
+const BG: Color = Color::Rgb(0x28, 0x28, 0x28);
+const RAIL: Color = Color::Rgb(0x3c, 0x38, 0x36);
+const EDGE: Color = Color::Rgb(0x50, 0x49, 0x45);
+const LABEL: Color = Color::Rgb(0xbd, 0xae, 0x93);
+const FG: Color = Color::Rgb(0xeb, 0xdb, 0xb2);
+const GREEN: Color = Color::Rgb(0xb8, 0xbb, 0x26);
+const CYAN: Color = Color::Rgb(0x8e, 0xc0, 0x7c);
+const YELLOW: Color = Color::Rgb(0xfa, 0xbd, 0x2f);
+const ORANGE: Color = Color::Rgb(0xfe, 0x80, 0x19);
+const RED: Color = Color::Rgb(0xfb, 0x49, 0x34);
 
-fn panel(title: impl Into<String>, color: Color) -> Block<'static> {
+fn color(status: Status) -> Color {
+    match status {
+        Status::Pending => FG,
+        Status::Running => CYAN,
+        Status::Done => GREEN,
+        Status::Failed => RED,
+        Status::Skipped => ORANGE,
+    }
+}
+
+fn split(area: Rect, height: u16) -> (Rect, Rect) {
+    let height = area.height.min(height);
+    (
+        Rect { height, ..area },
+        Rect {
+            y: area.y + height,
+            height: area.height - height,
+            ..area
+        },
+    )
+}
+
+fn border(focus: bool) -> Block<'static> {
     Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(PANEL).fg(TEXT))
-        .padding(Padding::horizontal(1))
-        .title(Span::styled(
-            format!(" {} ", title.into()),
-            Style::default().fg(color).bold(),
-        ))
-}
-
-pub fn render(app: &App, frame: &mut Frame) {
-    let area = frame.area();
-    frame.render_widget(Block::default().bg(BASE).fg(TEXT), area);
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
-        render_too_small(frame, area);
-        return;
-    }
-
-    let area = area.inner(Margin::new(u16::from(area.width >= 64), 0));
-    let logs = (area.height / 3).max(4);
-    let [header, progress, body, logs, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(4),
-        Constraint::Min(5),
-        Constraint::Length(logs),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    let [tasks, stats] = Layout::horizontal([
-        Constraint::Min(1),
-        Constraint::Length((body.width / 3).clamp(18, 30)),
-    ])
-    .areas(body);
-    render_header(frame, header, app);
-    render_progress(frame, progress, app);
-    render_tasks(frame, tasks, app);
-    render_stats(frame, stats, app);
-    render_logs(frame, logs, app);
-    render_status(frame, footer, app);
-    if app.show_help {
-        render_help(frame, area);
-    }
-}
-
-fn render_too_small(frame: &mut Frame, area: Rect) {
-    let lines = vec![
-        Line::from("终端尺寸过小").fg(GOLD).bold(),
-        Line::from(format!(
-            "当前 {}×{}，建议至少 {}×{}",
-            area.width, area.height, MIN_WIDTH, MIN_HEIGHT
-        ))
-        .fg(MUTED),
-        Line::from("请调整窗口大小后继续").fg(MUTED),
-    ];
-    let center = center_rect(area, area.width, area.height.min(4));
-    frame.render_widget(
-        Paragraph::new(lines).centered().wrap(Wrap { trim: true }),
-        center,
-    );
-}
-
-fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = vec![
-        " METATUBE ".fg(BASE).bg(ACCENT).bold(),
-        format!("  {}  ", app.mode_label).fg(TEXT).bold(),
-        format!("并发: {}  ", app.concurrency).fg(MUTED),
-    ];
-    if app.dry_run {
-        spans.push(" 预览模式 ".fg(BASE).bg(GOLD).bold());
-    }
-    let title = Line::from(spans);
-    let spare = (area.width as usize).saturating_sub(title.width() + 2);
-    frame.render_widget(title, area);
-    if area.width >= 70 && spare > 8 {
-        let version = concat!("  v", env!("CARGO_PKG_VERSION"));
-        frame.render_widget(
-            Line::from(vec![
-                truncate(&app.server_url, spare.saturating_sub(version.len())).fg(MUTED),
-                version.fg(ACCENT),
-            ])
-            .right_aligned(),
-            area,
-        );
-    }
-}
-
-fn render_progress(frame: &mut Frame, area: Rect, app: &App) {
-    let (label, color) = if app.fatal.is_some() {
-        ("发生错误", RED)
-    } else if app.scanning {
-        ("正在扫描目录", ACCENT)
-    } else if let Some(r) = &app.last_round {
-        if r.interrupted {
-            ("已中断", GOLD)
-        } else if r.failed > 0 {
-            ("处理完成", GOLD)
+        .border_style(if focus { YELLOW } else { EDGE })
+        .border_type(if focus {
+            BorderType::Thick
         } else {
-            ("处理完成", GREEN)
-        }
-    } else if app.round_active {
-        ("整理进度", ACCENT)
-    } else if app.watch_processing() {
-        ("文件监视", GREEN)
-    } else if app.watch_dir.is_some() {
-        ("等待新视频文件", GREEN)
-    } else {
-        ("准备中", ACCENT)
-    };
+            BorderType::Plain
+        })
+}
 
-    let block = panel(label, color);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let [top, bar] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
-    if let Some(message) = &app.fatal {
-        frame.render_widget(
-            Line::from(truncate(message, inner.width as usize)).fg(RED),
-            top,
-        );
-        frame.render_widget("按 q 或 Esc 退出".fg(MUTED), bar);
+fn panel(f: &mut Frame, area: Rect, title: &str, focus: bool, tint: Color) -> Rect {
+    let mut line = Line::from(" ");
+    if focus {
+        line.push_span("▶ ".fg(YELLOW));
+    }
+    let tint = if focus && tint == LABEL { YELLOW } else { tint };
+    line.push_span(format!("{title} ").fg(tint));
+    let block = border(focus).title(line.bold());
+    let inner = block.inner(area).inner(Margin::new(1, 0));
+    f.render_widget(block, area);
+    inner
+}
+
+pub fn render(app: &mut App, f: &mut Frame) {
+    let area = f.area();
+    if area.is_empty() {
         return;
     }
-    if app.scanning {
-        frame.render_widget(
-            Line::from(format!(
-                "{}  已遍历 {} 个目录",
+    f.buffer_mut()
+        .set_style(area, Style::default().fg(FG).bg(BG));
+    let (head, rest) = split(area, 1);
+    let (body, foot) = split(rest, rest.height.saturating_sub(1));
+    header(f, head, app);
+    if body.height < 3 || body.width < 12 {
+        f.render_widget("终端尺寸过小".fg(YELLOW), body);
+    } else if app.show_help {
+        help(f, body, app);
+    } else {
+        match app.nav.screen {
+            Screen::Overview => overview(f, body, app),
+            Screen::Logs => logs(f, body, app, true),
+            Screen::List | Screen::Item | Screen::Summary => records::draw(f, body, app),
+        }
+    }
+    footer(f, foot, app);
+    if app.mono {
+        for cell in &mut f.buffer_mut().content {
+            cell.set_fg(Color::Reset).set_bg(Color::Reset);
+        }
+    }
+}
+
+fn phase(app: &App) -> (String, Color) {
+    if app.fatal.is_some() {
+        ("发生错误".into(), RED)
+    } else if app.scanning {
+        (
+            format!(
+                "{} 正在扫描目录 · 已遍历 {} 个目录",
                 app.spinner_frame(),
                 app.scan_dirs
-            ))
-            .fg(ACCENT),
-            top,
-        );
-        return;
-    }
-    if let Some(round) = &app.last_round {
-        let mut spans = vec![
-            format!("{} 成功  ", round.success).fg(GREEN),
-            format!("{} 跳过  ", round.skipped).fg(GOLD),
-            format!("{} 失败", round.failed).fg(RED),
-        ];
-        if round.interrupted {
-            spans.push(
+            ),
+            CYAN,
+        )
+    } else if let Some(r) = &app.last_round {
+        if r.interrupted {
+            (
                 format!(
-                    "  未完成 {}/{}",
+                    "已中断 · 未完成 {}/{}",
                     app.total.saturating_sub(app.done),
                     app.total
-                )
-                .fg(GOLD),
-            );
-        }
-        frame.render_widget(Line::from(spans), top);
-        if app.total == 0 {
-            frame.render_widget("没有符合条件的视频".fg(MUTED), bar);
-            return;
-        }
-    } else if app.round_active && app.total > 0 {
-        let eta = app
-            .eta_secs()
-            .map(|s| format!("  ·  剩余 {}", format_duration(s)))
-            .unwrap_or_default();
-        frame.render_widget(
-            Line::from(vec![
-                format!("{} / {}  ", app.done, app.total).fg(TEXT).bold(),
-                format!("{:.0}%", app.done as f64 * 100.0 / app.total as f64).fg(ACCENT),
-                eta.fg(MUTED),
-            ]),
-            top,
-        );
-    } else {
-        let text = if app.watch_processing() {
-            format!(
-                "{}  正在处理 {} 个文件   ✓ {}   ✗ {}",
-                app.spinner_frame(),
-                app.tasks.len(),
-                app.stats.success,
-                app.stats.failed
+                ),
+                ORANGE,
             )
+        } else if app.total == 0 {
+            ("处理完成 · 没有符合条件的视频".into(), GREEN)
         } else {
-            format!("累计 {} 个文件", app.done)
-        };
-        frame.render_widget(Line::from(text).fg(color), top);
-        if let Some(path) = &app.watch_dir {
-            frame.render_widget(
-                Line::from(truncate(&path.display().to_string(), bar.width as usize)).fg(MUTED),
-                bar,
-            );
+            ("处理完成".into(), if r.failed > 0 { ORANGE } else { GREEN })
         }
-        return;
+    } else if app.round_active || app.watch_processing() {
+        (
+            format!(
+                "{} 正在处理 {} 个文件",
+                app.spinner_frame(),
+                app.running().len()
+            ),
+            CYAN,
+        )
+    } else if app.watch_dir.is_some() {
+        ("等待新视频文件".into(), CYAN)
+    } else {
+        ("准备中".into(), LABEL)
     }
-    let ratio = (app.done as f64 / app.total.max(1) as f64).clamp(0.0, 1.0);
-    frame.render_widget(
-        Gauge::default()
-            .ratio(ratio)
-            .use_unicode(true)
-            .label("")
-            .gauge_style(Style::default().fg(color).bg(BORDER)),
-        bar,
-    );
 }
 
-fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
-    let block = panel(format!("当前任务  {}", app.tasks.len()), ACCENT);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+fn header(f: &mut Frame, area: Rect, app: &App) {
+    let w = area.width as usize;
+    let mut line = Line::default();
+    if w >= 38 {
+        line.push_span(" metatube  ".fg(GREEN).bold());
+    }
+    if app.dry_run {
+        line.push_span("预览模式  ".fg(ORANGE).bold());
+    }
+    let (text, tint) = phase(app);
+    line.push_span(
+        truncate(&text, w.saturating_sub(line.width()))
+            .fg(tint)
+            .bold(),
+    );
+    for label in [
+        format!("  {}", app.mode.label()),
+        format!("  并发: {}", app.concurrency),
+    ] {
+        if line.width() + label.width() <= w {
+            line.push_span(label.fg(FG));
+        }
+    }
+    let end = format!("{}  v{}  ", app.server_url, env!("CARGO_PKG_VERSION"));
+    if w >= 70 && w > line.width() + end.width() {
+        line.push_span(" ".repeat(w - line.width() - end.width()));
+        line.push_span(end.fg(LABEL));
+    }
+    f.render_widget(line, area);
+}
+
+fn queue(f: &mut Frame, area: Rect, app: &App) {
+    let title = if app.total == 0 {
+        format!("整理进度 · 累计 {} 个文件", app.done)
+    } else {
+        format!("已完成队列 · 本轮 {} / {}", app.done, app.total)
+    };
+    let inner = panel(f, area, &title, app.nav.focus == Panel::Queue, LABEL);
     let width = inner.width as usize;
-    let visible = inner.height as usize;
-    // 窄窗口给文件名保留至少 8 列，属性和阶段移到下一行。
-    let stacked = app.tasks.iter().take(TASKS_VISIBLE_MAX).any(|task| {
-        let label = task.attributes.as_deref().unwrap_or_default();
-        width < 8 + 4 + label.width() + Stage::Normalize.label().width()
-    });
-    let rows = if stacked { 2 } else { 1 };
-    let overflow = app.tasks.len() > visible / rows;
-    let shown = app
-        .tasks
-        .len()
-        .min(TASKS_VISIBLE_MAX)
-        .min(visible.saturating_sub(usize::from(overflow)) / rows);
-    let mut lines = Vec::with_capacity(visible);
-    for task in app.tasks.iter().take(shown) {
-        let stage = task.stage.map(Stage::label).unwrap_or("识别番号");
-        let color = match task.stage {
-            Some(Stage::Detail) => VIOLET,
-            Some(Stage::Normalize) => GOLD,
-            Some(Stage::Move) => GREEN,
-            _ => ACCENT,
-        };
-        let label = task.attributes.as_deref().unwrap_or_default();
-        let split_stage = stacked && label.width() + stage.width() + 3 > width;
-        let name_width = if split_stage {
-            width.saturating_sub(stage.width() + 3)
-        } else if stacked {
-            width.saturating_sub(2)
-        } else {
-            width.saturating_sub(stage.width() + label.width() + 4)
-        };
-        let name = truncate(&task.filename, name_width);
-        let mut line = Line::from(vec![
-            format!("{} ", app.spinner_frame()).fg(color),
-            name.fg(TEXT),
-        ]);
-        if split_stage {
-            line.push_span(" ".repeat(width.saturating_sub(line.width() + stage.width())));
-            line.push_span(stage.fg(color));
-            lines.push(line);
-            lines.push(Line::from(truncate(label, width)).fg(MUTED));
+    if let Some(message) = &app.fatal {
+        f.render_widget(truncate(message, width).fg(RED), inner);
+    } else if let Some(path) = &app.watch_dir {
+        f.render_widget(
+            truncate(&format!("监视目录  {}", path.display()), width).fg(CYAN),
+            inner,
+        );
+    } else if app.total > 0 {
+        let value = (app.done as f64 / app.total as f64).min(1.);
+        let w = width.saturating_sub(8);
+        let used = (value * w as f64).round() as usize;
+        f.render_widget(
+            Line::from(vec![
+                "█".repeat(used).fg(GREEN),
+                "░".repeat(w - used).fg(RAIL),
+                format!("  {:5.1}%", value * 100.).fg(GREEN).bold(),
+            ]),
+            inner,
+        );
+    } else {
+        f.render_widget("░".repeat(width).fg(RAIL), inner);
+    }
+}
+
+fn states(f: &mut Frame, area: Rect, app: &App) {
+    let counts = [
+        app.list(Status::Pending).len(),
+        app.running().len(),
+        app.stats.success as usize,
+        app.stats.failed as usize,
+        app.stats.skipped as usize,
+    ];
+    let labels = Status::ALL.map(|s| format!("{} {}", s.label(), counts[s as usize]));
+    let wide = labels
+        .iter()
+        .all(|s| s.width() + 3 <= area.width as usize / 5);
+    for (i, s) in Status::ALL.into_iter().enumerate() {
+        if !wide && i != app.nav.col {
             continue;
         }
-        if stacked {
-            lines.push(line);
-            line = Line::from("  ");
+        let mut rect = area;
+        if wide {
+            let x = i * area.width as usize / 5;
+            rect.x += x as u16;
+            rect.width = ((i + 1) * area.width as usize / 5 - x) as u16;
         }
-        let gap = width.saturating_sub(line.width() + label.width() + stage.width() + 1);
-        line.push_span(" ".repeat(gap));
-        line.push_span(label.fg(MUTED));
-        line.push_span(" ");
-        line.push_span(stage.fg(color));
-        lines.push(line);
+        let focus = app.nav.focus == Panel::States && i == app.nav.col;
+        let block = border(focus);
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let mut label = Line::default();
+        if focus {
+            label.push_span("▶".fg(YELLOW));
+        }
+        if !wide {
+            label.push_span(format!("[{}] ", i + 1).fg(LABEL));
+        }
+        label.push_span(labels[i].as_str().fg(color(s)).bold());
+        f.render_widget(label.centered(), inner);
     }
-    if app.tasks.len() > shown {
-        lines.push(Line::from(format!("… 还有 {} 个任务", app.tasks.len() - shown)).fg(MUTED));
-    } else if app.tasks.is_empty() && app.recent_failures.is_empty() {
+}
+
+// 保留焦点所在面板。高度不足时，纵向导航会滚入其余栏目。
+fn overview(f: &mut Frame, mut body: Rect, app: &mut App) {
+    let focus = app.nav.focus;
+    if body.height >= 10 || focus == Panel::Queue {
+        let (area, rest) = split(body, 3);
+        queue(f, area, app);
+        body = rest;
+    }
+    if body.height >= 7 || focus == Panel::States {
+        let (area, rest) = split(body, 3);
+        states(f, area, app);
+        body = rest;
+    }
+    if body.height < 3 {
+        return;
+    }
+    let panels = &PANELS[2..];
+    let stride = if body.width < 64 { 2 } else { 1 };
+    let slots = app.running().len().clamp(1, 8) as u16;
+    // 为实时日志保留至少一行，优先展示实际运行的并发任务。
+    let running_height = if app.finished() && focus != Panel::Running {
+        0
+    } else {
+        (3 + stride * slots).min(body.height.saturating_sub(3).max(3 + stride))
+    };
+    let mut heights = [running_height, 3, 3, 3, 3, 3];
+    let active = panels.iter().position(|p| *p == focus).unwrap_or(0);
+    let mut start = active;
+    let mut end = active;
+    let mut left = body.height.saturating_sub(heights[active]);
+    while start > 0 && left >= heights[start - 1] {
+        start -= 1;
+        left -= heights[start];
+    }
+    while end + 1 < panels.len() && left >= heights[end + 1] {
+        end += 1;
+        left -= heights[end];
+    }
+    for i in start..=end {
+        if let Panel::Recent(s) = panels[i] {
+            let extra = left.min(app.list(s).len().saturating_sub(1).min(3) as u16);
+            heights[i] += extra;
+            left -= extra;
+        }
+    }
+    heights[1usize.clamp(start, end)] += left;
+    for i in start..=end {
+        if heights[i] == 0 {
+            continue;
+        }
+        let (area, rest) = split(body, heights[i]);
+        body = rest;
+        match panels[i] {
+            Panel::Running => running(f, area, app),
+            Panel::Logs => logs(f, area, app, false),
+            Panel::Recent(status) => {
+                let title = if status == Status::Failed {
+                    "最近失败"
+                } else {
+                    status.label()
+                };
+                let inner = panel(f, area, title, focus == panels[i], color(status));
+                records::preview(f, inner, app, status);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn running(f: &mut Frame, area: Rect, app: &App) {
+    let rect = panel(f, area, "当前任务", app.nav.focus == Panel::Running, LABEL);
+    let width = rect.width as usize;
+    let mut lines = vec![];
+    if app.running().is_empty() {
         let hint = if app.scanning {
             "正在查找视频文件"
         } else if app.last_round.is_some() {
@@ -294,98 +323,254 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             "暂无活动任务"
         };
-        lines.resize(visible.saturating_sub(1) / 2, Line::default());
-        lines.push(Line::from(hint).centered().fg(MUTED));
+        lines.push(Line::from(hint).fg(LABEL));
     }
-    if !app.recent_failures.is_empty() && lines.len() + 2 <= visible {
-        if !lines.is_empty() && lines.len() + 3 <= visible {
-            lines.push(Line::default());
-        }
-        lines.push(Line::from("最近失败").fg(RED).bold());
-        for (file, reason) in app.recent_failures.iter().rev().take(visible - lines.len()) {
-            let name = truncate(file, width / 2);
-            let remaining = width.saturating_sub(name.width() + 3);
-            lines.push(Line::from(vec![
-                name.fg(TEXT),
-                " · ".fg(MUTED),
-                truncate(reason, remaining).fg(RED),
-            ]));
-        }
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn render_stats(frame: &mut Frame, area: Rect, app: &App) {
-    let block = panel("统计", VIOLET);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let row = |label: &'static str, value: String, color: Color| {
-        let gap = (inner.width as usize).saturating_sub(label.width() + value.width());
-        Line::from(vec![
-            label.fg(color),
-            " ".repeat(gap).into(),
-            value.fg(color).bold(),
-        ])
-    };
-    let mut lines = vec![
-        row("成功", app.stats.success.to_string(), GREEN),
-        row("跳过", app.stats.skipped.to_string(), GOLD),
-        row("失败", app.stats.failed.to_string(), RED),
-    ];
-    if inner.height >= 6 {
-        lines.push(Line::default());
-    }
-    if app.total == 0 {
-        lines.push(row("累计", app.done.to_string(), TEXT));
-    } else {
-        lines.push(row("进度", format!("{}/{}", app.done, app.total), TEXT));
-    }
-    lines.push(row("运行", format_duration(app.elapsed_secs()), MUTED));
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
-fn render_logs(frame: &mut Frame, area: Rect, app: &App) {
-    let title = if app.log_scroll_offset > 0 {
-        format!(" 日志（已上滚 {} 行） ", app.log_scroll_offset)
-    } else {
-        " 日志 ".to_string()
-    };
-    let block = panel(
-        title.trim(),
-        if app.log_scroll_offset > 0 {
-            GOLD
+    let compact = width < 60;
+    let stride = if compact && rect.height >= 2 { 2 } else { 1 };
+    let visible = (rect.height as usize).saturating_sub(1).max(stride) / stride;
+    for task in app.running().iter().take(visible) {
+        let stage = task.stage.map(Stage::label).unwrap_or("识别番号");
+        let attrs = task.attributes.as_deref().unwrap_or_default();
+        let mut line = Line::from(vec![format!("{} ", app.spinner_frame()).fg(CYAN)]);
+        let reserve = if stride == 2 {
+            0
         } else {
-            MUTED
-        },
-    );
+            stage.width() + attrs.width() + 2
+        };
+        line.push_span(truncate(&task.filename(), width.saturating_sub(2 + reserve)).fg(FG));
+        if stride == 2 {
+            lines.push(line);
+            line = Line::from("  ");
+        }
+        line.push_span(
+            " ".repeat(width.saturating_sub(line.width() + attrs.width() + stage.width() + 1)),
+        );
+        line.push_span(attrs.fg(LABEL));
+        line.push_span(format!(" {stage}").fg(CYAN));
+        lines.push(line);
+    }
+    let mut time = Line::default();
+    if app.running().len() > visible {
+        time.push_span(format!("还有 {} 个任务  ", app.running().len() - visible).fg(ORANGE));
+    }
+    if let Some(at) = app.next_schedule {
+        let seconds = (at - chrono::Local::now()).num_seconds().max(0) as u64;
+        time.push_span(format!("下次调度 {}  ", format_duration(seconds)).fg(YELLOW));
+    }
+    time.push_span("已用耗时  ".fg(LABEL));
+    time.push_span(format_duration(app.elapsed_secs()).fg(FG).bold());
+    if let Some(eta) = app.eta_secs() {
+        time.push_span("    预计剩余时间  ".fg(LABEL));
+        time.push_span(format_duration(eta).fg(FG).bold());
+    }
+    lines.push(time);
+    f.render_widget(Paragraph::new(lines), rect);
+}
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+fn logs(f: &mut Frame, area: Rect, app: &mut App, full: bool) {
+    let title = if app.log_scroll_offset > 0 {
+        format!("日志 · 已上滚 {} 行", app.log_scroll_offset)
+    } else {
+        "实时日志".into()
+    };
+    let rect = panel(f, area, &title, full || app.nav.focus == Panel::Logs, LABEL);
+    let width = rect.width as usize;
+    let vis = rect.height as usize;
+    let mut window = Vec::with_capacity(vis);
+    if full {
+        app.nav.page = vis;
+        app.nav.stride = width.saturating_sub(4).max(1);
+        app.log_scroll_offset = app
+            .log_scroll_offset
+            .min(app.logs.len().saturating_sub(vis));
+    }
+    let end = app.logs.len().saturating_sub(app.log_scroll_offset);
+    if full {
+        let start = end.saturating_sub(vis);
+        let longest = app
+            .logs
+            .range(start..end)
+            .map(|l| 16 + l.message.width())
+            .max()
+            .unwrap_or(0);
+        app.nav.max_horizontal = longest.saturating_sub(width);
+        app.nav.horizontal = app.nav.horizontal.min(app.nav.max_horizontal);
+        for log in app.logs.range(start..end) {
+            let (tint, level) = level_style(log.level);
+            let line = Line::from(vec![
+                format!("{} ", log.time).fg(LABEL),
+                format!("[{level}] ").fg(tint),
+                log.message.as_str().fg(FG),
+            ]);
+            if app.nav.horizontal == 0 {
+                window.push(line);
+            } else {
+                let text = line.to_string();
+                let (_, tail) = split_at_width(&text, app.nav.horizontal);
+                window.push(Line::from(tail.to_string()));
+            }
+        }
+    } else {
+        for log in app.logs.range(..end).rev() {
+            window.extend(
+                build_log_lines(log, width)
+                    .into_iter()
+                    .rev()
+                    .take(vis - window.len()),
+            );
+            if window.len() == vis {
+                break;
+            }
+        }
+        window.reverse();
+    }
+    if window.is_empty() {
+        window.push(Line::from("等待日志").fg(LABEL));
+    }
+    f.render_widget(Paragraph::new(window), rect);
+}
 
-    let vis = inner.height as usize;
-    let width = inner.width as usize;
-    if vis == 0 || width == 0 || app.logs.is_empty() {
+fn footer(f: &mut Frame, area: Rect, app: &App) {
+    f.render_widget(Block::default().bg(RAIL), area);
+    let w = area.width as usize;
+    let nav = &app.nav;
+    if nav.editing {
+        let prefix = if nav.backwards { "\\" } else { "/" };
+        let mut s = nav.search.as_str();
+        while s.width() + 2 > w && !s.is_empty() {
+            s = &s[s.chars().next().unwrap().len_utf8()..];
+        }
+        let mut line = Line::from(vec![prefix.fg(YELLOW), s.fg(FG), "▏".fg(YELLOW)]);
+        if line.width() + 34 <= w {
+            line.push_span("   Enter 确定  Esc 取消  Ctrl+U 清空".fg(LABEL));
+        }
+        f.render_widget(line, area);
         return;
     }
-
-    // 尾部窗口跟随 + 手动滚动偏移（按逻辑行）：
-    // 每条日志先按显示宽度切分成行（首行带 时间戳/级别 前缀），
-    // 从窗口末尾向前收集逻辑行直到填满视口显示行数；
-    // 只保留视口能够容纳的尾部显示行。
-    let end = app.logs.len() - app.log_scroll_offset.min(app.logs.len());
-    let mut window: Vec<Line<'_>> = Vec::with_capacity(vis);
-    let mut idx = end;
-    while idx > 0 && window.len() < vis {
-        idx -= 1;
-        let lines = build_log_lines(&app.logs[idx], width);
-        // 倒序收集时也倒序加入续行，整体翻转后保留每条消息的阅读顺序。
-        window.extend(lines.into_iter().rev().take(vis - window.len()));
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    if app.show_help {
+        left.extend([("Esc", "返回"), ("j/k", "滚动")]);
+    } else {
+        right.push(("?", "帮助"));
+        if app.finished() {
+            right.push(("q", "退出"));
+        } else if nav.screen == Screen::Overview {
+            right.push(("Ctrl+C", "中断"));
+        }
+        match nav.screen {
+            Screen::Overview => {
+                let label = match nav.focus {
+                    Panel::Queue => "队列详情",
+                    Panel::Logs => "查看日志",
+                    _ => "查看列表",
+                };
+                left.push(("Enter", label));
+                if nav.focus == Panel::Queue {
+                    left.push(("r", "刷新"));
+                }
+            }
+            Screen::List | Screen::Item => {
+                left.push(("Esc", "返回"));
+                if nav.screen == Screen::List {
+                    left.extend([("Enter", "详情"), ("/\\", "正反搜索")]);
+                    if !nav.search.is_empty() {
+                        left.push(("n/N", "重复搜索"));
+                    }
+                }
+                if app.selected_path().is_some() {
+                    left.extend([("y", "复制路径"), ("o", "定位文件")]);
+                    if app.selected().is_some_and(|t| t.output.is_some()) {
+                        left.push(("Tab", "切换路径"));
+                    }
+                }
+            }
+            Screen::Logs => left.extend([("Esc", "返回"), ("G", "跟随最新"), ("h/l", "横向滚动")]),
+            Screen::Summary => left.push(("Esc", "返回")),
+        }
     }
-    window.reverse();
-
-    frame.render_widget(Paragraph::new(window), inner);
+    let cap = |(key, label): (&'static str, &'static str)| {
+        let k = if app.mono {
+            format!("[{key}]")
+        } else {
+            format!(" {key} ")
+        };
+        [
+            k.fg(YELLOW).bg(EDGE).bold(),
+            format!(" {label} ").fg(if key == "Ctrl+C" { RED } else { FG }),
+        ]
+    };
+    let mut rhs = Line::default();
+    for pair in right.into_iter().rev() {
+        let spans = cap(pair);
+        if rhs.width() + spans.iter().map(Span::width).sum::<usize>() <= w {
+            rhs.spans.splice(0..0, spans);
+        }
+    }
+    let mut line = Line::default();
+    let avail = w.saturating_sub(rhs.width());
+    if let Some(msg) = &nav.feedback {
+        line.push_span(truncate(msg, avail).fg(YELLOW));
+    } else {
+        for pair in left {
+            let spans = cap(pair);
+            if line.width() + spans.iter().map(Span::width).sum::<usize>() <= avail {
+                line.spans.extend(spans);
+            }
+        }
+    }
+    line.push_span(" ".repeat(avail.saturating_sub(line.width())));
+    line.spans.extend(rhs.spans);
+    f.render_widget(line, area);
 }
 
+fn help(f: &mut Frame, area: Rect, app: &mut App) {
+    let rect = panel(f, area, "快捷键帮助", true, LABEL);
+    let entries = [
+        ("总览", ""),
+        ("j/k  ↓/↑", "上下切换栏目，首尾循环"),
+        ("h/l  ←/→", "在状态栏切换状态"),
+        ("Tab / Shift+Tab", "逐个遍历栏目和状态"),
+        ("1 2 3 4 5", "待处理、运行、完成、失败、跳过"),
+        ("Enter / z", "展开栏目，z 返回总览"),
+        ("d / L", "运行任务详情 / 总览打开日志"),
+        ("列表与详情", ""),
+        ("j/k  方向键", "选择任务，Enter 或 i 查看详情"),
+        ("PgUp / PgDn", "翻页滚动日志、列表或详情"),
+        ("Ctrl+U/P  Ctrl+D", "列表上翻页 / 下翻页"),
+        ("gg / G", "首尾跳转，也可用 Home / End"),
+        ("/ 或 \\", "正向或反向搜索，Enter 查找"),
+        ("n / N", "同向或反向重复搜索"),
+        ("Tab  y  o", "切换路径、复制路径、定位文件"),
+        ("日志与运行", ""),
+        ("h/l  G", "横向查看长日志，G 恢复跟随"),
+        ("? / F1", "切换帮助"),
+        ("Esc  r", "返回上页 / 刷新界面"),
+        ("Ctrl+C", "仅在总览中断运行"),
+        ("q / Q", "单次结束后退出程序"),
+    ];
+    let mut lines = Vec::new();
+    for (key, text) in entries {
+        if text.is_empty() {
+            lines.push(Line::from(key).fg(CYAN).bold());
+            continue;
+        }
+        let mut line = Line::from(vec![format!("{key:<19}").fg(YELLOW).bold()]);
+        if line.width() + text.width() > rect.width as usize {
+            lines.push(line);
+            line = Line::default();
+        }
+        line.push_span(text.fg(FG));
+        lines.push(line);
+    }
+    app.nav.page = rect.height as usize;
+    app.nav.max_scroll = lines.len().saturating_sub(app.nav.page);
+    app.nav.help_scroll = app.nav.help_scroll.min(app.nav.max_scroll);
+    f.render_widget(
+        Paragraph::new(lines).scroll((app.nav.help_scroll as u16, 0)),
+        rect,
+    );
+}
 /// 单条日志 → 若干渲染行：首行带 时间戳/级别着色 前缀，
 /// 超宽消息按显示宽度（中文占 2 列）续行，不用 ratatui 的 word wrap——
 /// 中文消息无空格，word wrap 会整段下移且行数不可精确预估。
@@ -408,13 +593,13 @@ fn build_log_lines(log: &LogLine, width: usize) -> Vec<Line<'_>> {
         let (chunk, remaining) = split_at_width(rest, avail);
         if first {
             lines.push(Line::from(vec![
-                Span::styled(time.clone(), Style::default().fg(MUTED)),
+                Span::styled(time.clone(), Style::default().fg(LABEL)),
                 Span::styled(level.clone(), Style::default().fg(color)),
-                Span::styled(chunk, Style::default().fg(TEXT)),
+                Span::styled(chunk, Style::default().fg(FG)),
             ]));
             first = false;
         } else {
-            lines.push(Line::from(vec![" ".repeat(indent).into(), chunk.fg(TEXT)]));
+            lines.push(Line::from(vec![" ".repeat(indent).into(), chunk.fg(FG)]));
         }
         if remaining.is_empty() {
             break;
@@ -438,86 +623,13 @@ fn split_at_width(s: &str, max_w: usize) -> (&str, &str) {
     (s, "")
 }
 
-fn render_status(frame: &mut Frame, area: Rect, app: &App) {
-    let mut spans = vec![
-        " q ".fg(BASE).bg(ACCENT).bold(),
-        " 退出   ".fg(TEXT),
-        "↑↓".fg(ACCENT),
-        " 滚动   ".fg(TEXT),
-        "?".fg(ACCENT),
-        " 帮助".fg(TEXT),
-    ];
-    if area.width >= 70 {
-        spans.push("   PgUp/PgDn".fg(ACCENT));
-        spans.push(" 翻页".fg(TEXT));
-    }
-    let hint = if let Some(at) = app.next_schedule {
-        let seconds = (at - chrono::Local::now()).num_seconds().max(0) as u64;
-        format!("下次调度 {}", format_duration(seconds))
-    } else if app.fatal.is_some() || app.last_round.is_some() {
-        "按 q 或 Esc 退出".to_owned()
-    } else if app.log_scroll_offset > 0 {
-        "End 跟随最新".to_owned()
-    } else {
-        "实时日志".to_owned()
-    };
-    frame.render_widget(Line::from(spans), area);
-    frame.render_widget(Line::from(hint).fg(MUTED).right_aligned(), area);
-}
-
-/// 帮助浮层：全屏居中的快捷键一览，`?` 切换。
-fn render_help(frame: &mut Frame, area: Rect) {
-    let w = (area.width * 3 / 5)
-        .max(40)
-        .min(area.width.saturating_sub(4));
-    let h = 10u16.min(area.height.saturating_sub(4));
-    let popup = center_rect(area, w, h);
-
-    let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let entries = [
-        ("q / Esc", "退出程序"),
-        ("Ctrl+C", "退出程序"),
-        ("↑ / ↓", "逐行滚动日志"),
-        ("PgUp / PgDn", "翻页滚动日志"),
-        ("Home / End", "跳到最旧 / 最新日志"),
-        ("?", "切换本帮助"),
-    ];
-    let lines: Vec<Line<'_>> = entries
-        .iter()
-        .map(|(k, desc)| {
-            Line::from(vec![
-                Span::styled(format!("{:<12}", k), key),
-                Span::styled(*desc, Style::default().fg(TEXT)),
-            ])
-        })
-        .collect();
-
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(lines).block(panel("帮助", ACCENT).padding(Padding::new(2, 1, 1, 1))),
-        popup,
-    );
-}
-
-/// 在 `area` 内取居中的 w×h 矩形。
-fn center_rect(area: Rect, w: u16, h: u16) -> Rect {
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 2;
-    Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    }
-}
-
 fn level_style(level: Level) -> (Color, &'static str) {
     match level {
         Level::ERROR => (RED, "ERRO"),
-        Level::WARN => (GOLD, "WARN"),
+        Level::WARN => (ORANGE, "WARN"),
         Level::INFO => (GREEN, "INFO"),
-        Level::DEBUG => (ACCENT, "DEBG"),
-        Level::TRACE => (VIOLET, "TRCE"),
+        Level::DEBUG => (CYAN, "DEBG"),
+        Level::TRACE => (LABEL, "TRCE"),
     }
 }
 
@@ -556,6 +668,7 @@ mod tests {
 
     use super::super::app::App;
     use super::{build_log_lines, format_duration, render, split_at_width, truncate, LogLine};
+    use crate::config::RunMode;
     use crate::tui::event::{AppEvent, FileStatus, Stage};
 
     fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
@@ -588,25 +701,30 @@ mod tests {
 
     #[test]
     fn test_render_active_round_shows_gauge_and_stats() {
-        let mut app = App::new("单次扫描", "http://localhost:8080".into());
-        app.handle_event(AppEvent::RoundStart { total: 4 });
+        let mut app = App::new(RunMode::Once, "http://localhost:8080".into());
+        app.handle_event(AppEvent::round(4));
         app.handle_event(AppEvent::FileStart {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileStage {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+
             stage: Stage::Search,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+            output: None,
             status: FileStatus::Skipped,
             reason: None,
         });
         app.handle_event(AppEvent::FileStart {
-            filename: "SSIS-002.mp4".into(),
+            path: "SSIS-002.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileStage {
-            filename: "SSIS-002.mp4".into(),
+            path: "SSIS-002.mp4".into(),
+
             stage: Stage::Detail,
         });
 
@@ -620,15 +738,17 @@ mod tests {
 
     #[test]
     fn test_render_unicode_gauge_blocks() {
-        let mut app = App::new("单次扫描", "srv".into());
-        app.handle_event(AppEvent::RoundStart { total: 2 });
+        let mut app = App::new(RunMode::Once, "srv".into());
+        app.handle_event(AppEvent::round(2));
         app.handle_event(AppEvent::FileDone {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            output: None,
             status: FileStatus::Skipped,
             reason: None,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "b.mp4".into(),
+            path: "b.mp4".into(),
+            output: None,
             status: FileStatus::Skipped,
             reason: None,
         });
@@ -636,12 +756,12 @@ mod tests {
         let out = render_to_string(&mut app, 100, 30);
         // Gauge Unicode 模式应渲染八分块字符而非 ASCII
         assert!(out.contains('█'), "应包含 Unicode 全块字符: {}", out);
-        assert!(!out.contains('#'), "不应包含 ASCII 进度字符");
+        assert!(out.contains("100.0%"));
     }
 
     #[test]
     fn test_render_scanning_spinner() {
-        let mut app = App::new("单次扫描", "srv".into());
+        let mut app = App::new(RunMode::Once, "srv".into());
         app.handle_event(AppEvent::ScanStart);
         app.handle_event(AppEvent::ScanProgress { dirs: 7 });
 
@@ -657,8 +777,8 @@ mod tests {
 
     #[test]
     fn test_render_round_done_summary() {
-        let mut app = App::new("单次扫描", "srv".into());
-        app.handle_event(AppEvent::RoundStart { total: 3 });
+        let mut app = App::new(RunMode::Once, "srv".into());
+        app.handle_event(AppEvent::round(3));
         app.handle_event(AppEvent::RoundDone {
             success: 2,
             skipped: 1,
@@ -668,18 +788,19 @@ mod tests {
 
         let out = visible_text(&mut app);
         assert!(out.contains("处理完成"));
-        assert!(out.contains("2成功"));
-        assert!(out.contains("1跳过"));
+        assert!(out.contains("完成2"));
+        assert!(out.contains("跳过1"));
         // 完成后等待用户手动退出，应有按键提示
-        assert!(out.contains("按q或Esc退出"));
+        assert!(out.contains("q退出") || out.contains("[q]退出"));
     }
 
     #[test]
     fn test_render_interrupted_summary() {
-        let mut app = App::new("单次扫描", "srv".into());
-        app.handle_event(AppEvent::RoundStart { total: 10 });
+        let mut app = App::new(RunMode::Once, "srv".into());
+        app.handle_event(AppEvent::round(10));
         app.handle_event(AppEvent::FileDone {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
@@ -697,7 +818,7 @@ mod tests {
 
     #[test]
     fn test_render_fatal_state() {
-        let mut app = App::new("单次扫描", "srv".into());
+        let mut app = App::new(RunMode::Once, "srv".into());
         app.handle_event(AppEvent::Fatal {
             message: "无法连接服务器".into(),
         });
@@ -705,20 +826,22 @@ mod tests {
         let out = visible_text(&mut app);
         assert!(out.contains("发生错误"));
         assert!(out.contains("无法连接服务器"));
-        assert!(out.contains("按q或Esc退出"));
+        assert!(out.contains("q退出") || out.contains("[q]退出"));
     }
 
     #[test]
     fn test_render_watch_processing_progress() {
-        let mut app = App::new("文件监视", "srv".into());
+        let mut app = App::new(RunMode::Watch, "srv".into());
         app.handle_event(AppEvent::WatchReady {
             path: std::path::PathBuf::from("D:/videos"),
         });
         app.handle_event(AppEvent::FileStart {
-            filename: "SSIS-100.mp4".into(),
+            path: "SSIS-100.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "SSIS-099.mp4".into(),
+            path: "SSIS-099.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
@@ -729,19 +852,21 @@ mod tests {
             "watch 处理中应显示活动任务数: {}",
             out
         );
-        assert!(out.contains("✓1"), "应显示累计成功数");
+        assert!(out.contains("完成1"), "应显示累计成功数");
     }
 
     #[test]
     fn test_render_stats_cumulative_when_no_total() {
-        let mut app = App::new("文件监视", "srv".into());
+        let mut app = App::new(RunMode::Watch, "srv".into());
         app.handle_event(AppEvent::FileDone {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "b.mp4".into(),
+            path: "b.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
@@ -753,10 +878,11 @@ mod tests {
 
     #[test]
     fn test_render_recent_failures() {
-        let mut app = App::new("单次扫描", "srv".into());
-        app.handle_event(AppEvent::RoundStart { total: 2 });
+        let mut app = App::new(RunMode::Once, "srv".into());
+        app.handle_event(AppEvent::round(2));
         app.handle_event(AppEvent::FileDone {
-            filename: "ABC-123.mp4".into(),
+            path: "ABC-123.mp4".into(),
+            output: None,
             status: FileStatus::Failed,
             reason: Some("网络超时".into()),
         });
@@ -769,7 +895,7 @@ mod tests {
 
     #[test]
     fn test_render_dry_run_badge_and_concurrency() {
-        let mut app = App::new("单次扫描", "srv".into()).with_meta(true, 6);
+        let mut app = App::new(RunMode::Once, "srv".into()).with_meta(true, 6);
         let out = visible_text(&mut app);
         assert!(out.contains("预览模式"), "dry-run 应有醒目徽章");
         assert!(out.contains("并发:6"));
@@ -777,14 +903,14 @@ mod tests {
 
     #[test]
     fn test_render_empty_tasks_placeholder() {
-        let mut app = App::new("单次扫描", "srv".into());
+        let mut app = App::new(RunMode::Once, "srv".into());
         let out = visible_text(&mut app);
         assert!(out.contains("暂无活动任务"));
     }
 
     #[test]
     fn test_render_logs_with_level_colors() {
-        let mut app = App::new("文件监视", "srv".into());
+        let mut app = App::new(RunMode::Watch, "srv".into());
         app.handle_event(AppEvent::Log {
             level: Level::INFO,
             message: "hello tui".into(),
@@ -796,7 +922,7 @@ mod tests {
 
     #[test]
     fn test_render_logs_wrap_long_line() {
-        let mut app = App::new("单次扫描", "srv".into());
+        let mut app = App::new(RunMode::Once, "srv".into());
         // 超过日志面板宽度的长路径，按显示宽度续行后尾部内容仍应可见
         let long_msg = format!("{}-尾部标记", "很长的文件路径".repeat(30));
         app.handle_event(AppEvent::Log {
@@ -810,7 +936,7 @@ mod tests {
 
     #[test]
     fn test_render_watch_status_bar() {
-        let mut app = App::new("文件监视", "srv".into());
+        let mut app = App::new(RunMode::Watch, "srv".into());
         app.handle_event(AppEvent::WatchReady {
             path: std::path::PathBuf::from("D:/videos"),
         });
@@ -821,21 +947,21 @@ mod tests {
 
     #[test]
     fn test_render_too_small_terminal() {
-        let mut app = App::new("单次扫描", "srv".into());
+        let mut app = App::new(RunMode::Once, "srv".into());
         app.handle_event(AppEvent::Log {
             level: Level::INFO,
             message: "不应出现".into(),
         });
 
-        let out = squeezed_text(&mut app, 40, 20);
-        assert!(out.contains("终端尺寸过小"));
-        assert!(out.contains("40×20"));
-        assert!(!out.contains("不应出现"), "过小时不应渲染正常布局");
+        let out = squeezed_text(&mut app, 10, 4);
+        assert!(!out.contains("不应出现"));
+        let narrow = squeezed_text(&mut app, 40, 20);
+        assert!(narrow.contains("实时日志"));
     }
 
     #[test]
     fn test_render_help_overlay() {
-        let mut app = App::new("单次扫描", "srv".into());
+        let mut app = App::new(RunMode::Once, "srv".into());
         app.show_help = true;
         let out = visible_text(&mut app);
         assert!(out.contains("帮助"));
@@ -845,7 +971,7 @@ mod tests {
 
     #[test]
     fn test_render_header_compact_hides_server() {
-        let mut app = App::new("单次扫描", "http://localhost:8080".into());
+        let mut app = App::new(RunMode::Once, "http://localhost:8080".into());
         // 宽度低于阈值：服务器省略，模式保留
         let out = squeezed_text(&mut app, 60, 30);
         assert!(out.contains("单次扫描"));
@@ -897,7 +1023,7 @@ mod tests {
     }
     #[test]
     fn test_render_file_attributes() {
-        let mut app = App::new("单次扫描", "localhost".into());
+        let mut app = App::new(RunMode::Once, "localhost".into());
         let cases = [
             ("ABC-123-C-LTX.mp4", "已解码+有字幕"),
             ("ABC-123-C_restored.mp4", "已解码+有字幕"),
@@ -905,13 +1031,15 @@ mod tests {
             ("ABC-123-C.mp4", "有字幕"),
             ("ABC-123.mp4", "无标记"),
         ];
-        app.handle_event(AppEvent::RoundStart { total: cases.len() });
+        app.handle_event(AppEvent::round(cases.len()));
         for (filename, label) in cases {
             app.handle_event(AppEvent::FileStart {
-                filename: filename.into(),
+                path: filename.into(),
+                size: 0,
             });
             app.handle_event(AppEvent::FileAttributes {
-                filename: filename.into(),
+                path: filename.into(),
+                number: String::new(),
                 label: label.into(),
             });
         }
@@ -932,19 +1060,22 @@ mod tests {
 
     #[test]
     fn test_render_compact_fc2_part_and_version() {
-        let mut app = App::new("单次扫描", "localhost".into());
+        let mut app = App::new(RunMode::Once, "localhost".into());
         let filename = "FC2-0012345-02-C-LTX.mp4".to_string();
         app.handle_event(AppEvent::FileStart {
-            filename: filename.clone(),
+            path: filename.clone().into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileAttributes {
             label: crate::naming::parse(std::path::Path::new(&filename))
                 .unwrap()
                 .display_label(),
-            filename: filename.clone(),
+            path: filename.clone().into(),
+            number: String::new(),
         });
         app.handle_event(AppEvent::FileStage {
-            filename,
+            path: filename.into(),
+
             stage: Stage::Move,
         });
         let compact = squeezed_text(&mut app, 50, 16);
@@ -955,18 +1086,21 @@ mod tests {
 
     #[test]
     fn test_render_compact_long_filename() {
-        let mut app = App::new("单次扫描", "localhost".into()).with_meta(true, 4);
-        app.handle_event(AppEvent::RoundStart { total: 4 });
+        let mut app = App::new(RunMode::Once, "localhost".into()).with_meta(true, 4);
+        app.handle_event(AppEvent::round(4));
         let filename = format!("ABC-001-{}.mp4", "很长的文件名".repeat(12));
         app.handle_event(AppEvent::FileStart {
-            filename: filename.clone(),
+            path: filename.clone().into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileAttributes {
-            filename: filename.clone(),
+            path: filename.clone().into(),
+            number: String::new(),
             label: "已解码+有字幕".into(),
         });
         app.handle_event(AppEvent::FileStage {
-            filename,
+            path: filename.into(),
+
             stage: Stage::Normalize,
         });
         for (w, h) in [(50, 16), (80, 24), (120, 36)] {
@@ -979,7 +1113,7 @@ mod tests {
                 "标准化演员",
                 "0/4",
                 "日志",
-                "退出",
+                "中断",
             ] {
                 assert!(text.contains(label), "{w}x{h} 缺少 {label}: {text}");
             }
@@ -987,14 +1121,14 @@ mod tests {
     }
     #[test]
     fn test_render_log_scroll_keeps_position() {
-        let mut app = App::new("文件监视", "localhost".into());
+        let mut app = App::new(RunMode::Watch, "localhost".into());
         for message in ["start", "before", "middle", "end"] {
             app.handle_event(AppEvent::Log {
                 level: Level::INFO,
                 message: message.into(),
             });
         }
-        app.scroll_logs_up();
+        app.scroll_logs(1);
         app.handle_event(AppEvent::Log {
             level: Level::INFO,
             message: "latest".into(),
@@ -1002,7 +1136,89 @@ mod tests {
         let out = visible_text(&mut app);
         assert!(out.contains("middle"));
         assert!(!out.contains("[INFO]end"));
-        app.scroll_logs_bottom();
+        app.scroll_logs(isize::MIN);
         assert!(visible_text(&mut app).contains("latest"));
+    }
+
+    #[test]
+    fn test_ui_javq_colors_and_mono_focus() {
+        use ratatui::style::Color;
+
+        let mut app = App::new(RunMode::Once, "srv".into());
+        for mono in [false, true] {
+            app.mono = mono;
+            let mut terminal = TestTerminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|f| render(&mut app, f)).unwrap();
+            let cells = &terminal.backend().buffer().content;
+            assert_eq!(cells[80].symbol(), "┏");
+            assert_eq!(cells[80 * 4].symbol(), "┌");
+            if mono {
+                assert!(cells
+                    .iter()
+                    .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+            } else {
+                assert_eq!(cells[80].fg, super::YELLOW);
+                assert_eq!(cells[0].bg, super::BG);
+                assert_eq!(cells[80 * 4].fg, super::EDGE);
+                assert_eq!(cells[80 * 23].bg, super::EDGE);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ui_resizing_list_detail_and_log() {
+        use crate::tui::input::Screen;
+
+        let mut app = App::new(RunMode::Once, "srv".into());
+        app.handle_event(AppEvent::RoundStart {
+            files: vec![("input/测试.mp4".into(), 1234567)],
+        });
+        app.handle_event(AppEvent::FileStart {
+            path: "input/测试.mp4".into(),
+            size: 1234567,
+        });
+        app.handle_event(AppEvent::FileDone {
+            path: "input/测试.mp4".into(),
+            status: FileStatus::Failed,
+            output: None,
+            reason: Some("网络超时".into()),
+        });
+        app.nav.screen = Screen::List;
+        app.nav.col = 3;
+        let wide = visible_text(&mut app);
+        for field in [
+            "排序",
+            "序号",
+            "文件路径",
+            "文件大小",
+            "#1",
+            "测试.mp4",
+            "失败原因",
+            "网络超时",
+        ] {
+            assert!(wide.contains(field), "{wide}");
+        }
+        assert!(squeezed_text(&mut app, 40, 16).contains("1.2MB"));
+        assert!(!squeezed_text(&mut app, 80, 8).contains("失败原因"));
+        for screen in [
+            Screen::Overview,
+            Screen::List,
+            Screen::Summary,
+            Screen::Item,
+            Screen::Logs,
+        ] {
+            app.nav.screen = screen;
+            for (w, h) in [
+                (1, 1),
+                (12, 5),
+                (20, 7),
+                (45, 12),
+                (50, 16),
+                (80, 24),
+                (120, 40),
+            ] {
+                render_to_string(&mut app, w, h);
+            }
+        }
     }
 }

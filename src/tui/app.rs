@@ -8,27 +8,63 @@ use chrono::{DateTime, Local};
 use tracing::Level;
 
 use super::event::{AppEvent, FileStatus, Stage};
+use super::input::Navigation;
+use crate::config::RunMode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl Status {
+    pub const ALL: [Self; 5] = [
+        Self::Pending,
+        Self::Running,
+        Self::Done,
+        Self::Failed,
+        Self::Skipped,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "待处理",
+            Self::Running => "运行",
+            Self::Done => "完成",
+            Self::Failed => "失败",
+            Self::Skipped => "跳过",
+        }
+    }
+}
 
 /// 日志环形缓冲容量。
 const LOG_BUFFER_MAX: usize = 500;
 
-/// 统计面板保留的最近失败条数。
-pub const RECENT_FAILURES_MAX: usize = 3;
-
-/// 日志翻页滚动步长（逻辑行）。
-const LOG_PAGE_SCROLL: usize = 10;
+/// 监视模式常驻运行，每种结果只保留最近的 500 条，计数不截断。
+const WATCH_HISTORY_MAX: usize = 500;
 
 /// 盲文 spinner 帧（非 ASCII）。
 pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// 活动任务列表最多渲染的条数，超出部分汇总显示。
-pub const TASKS_VISIBLE_MAX: usize = 8;
-
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 pub struct TaskState {
-    pub filename: String,
+    pub id: usize,
+    pub path: PathBuf,
+    pub size: u64,
+    pub number: String,
     pub attributes: Option<String>,
     pub stage: Option<Stage>,
+    pub output: Option<PathBuf>,
+    pub reason: Option<String>,
+}
+
+impl TaskState {
+    pub fn filename(&self) -> std::borrow::Cow<'_, str> {
+        self.path.file_name().unwrap_or_default().to_string_lossy()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -56,8 +92,7 @@ pub struct LogLine {
 
 #[derive(Debug)]
 pub struct App {
-    /// 运行模式显示名（单次扫描 / 定时执行 / 文件监视）。
-    pub mode_label: &'static str,
+    pub mode: RunMode,
     pub server_url: String,
     /// 预览模式（dry-run），头部显示醒目徽章。
     pub dry_run: bool,
@@ -71,12 +106,12 @@ pub struct App {
     pub done: usize,
     pub round_started_at: Option<Instant>,
     pub round_active: bool,
-    /// 活动任务（处理中的文件）。
-    pub tasks: Vec<TaskState>,
+    rows: [VecDeque<TaskState>; 5],
+    next_id: usize,
     pub stats: Stats,
     pub last_round: Option<RoundSummary>,
-    /// 最近失败的文件与原因摘要（新失败在尾部）。
-    pub recent_failures: VecDeque<(String, String)>,
+    pub nav: Navigation,
+    pub mono: bool,
     /// 业务致命错误，进度区优先展示。
     pub fatal: Option<String>,
     pub next_schedule: Option<DateTime<Local>>,
@@ -94,9 +129,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(mode_label: &'static str, server_url: String) -> Self {
+    pub fn new(mode: RunMode, server_url: String) -> Self {
         Self {
-            mode_label,
+            mode,
             server_url,
             dry_run: false,
             concurrency: 4,
@@ -106,10 +141,12 @@ impl App {
             done: 0,
             round_started_at: None,
             round_active: false,
-            tasks: Vec::new(),
+            rows: Default::default(),
+            next_id: 1,
+            nav: Navigation::default(),
+            mono: std::env::var_os("NO_COLOR").is_some(),
             stats: Stats::default(),
             last_round: None,
-            recent_failures: VecDeque::new(),
             fatal: None,
             next_schedule: None,
             watch_dir: None,
@@ -129,6 +166,29 @@ impl App {
         self
     }
 
+    pub fn list(&self, status: Status) -> &VecDeque<TaskState> {
+        &self.rows[status as usize]
+    }
+
+    pub fn running(&self) -> &VecDeque<TaskState> {
+        self.list(Status::Running)
+    }
+
+    pub fn finished(&self) -> bool {
+        self.fatal.is_some() || (self.mode == RunMode::Once && self.last_round.is_some())
+    }
+
+    fn new_task(&mut self, path: PathBuf, size: u64) -> TaskState {
+        let id = self.next_id;
+        self.next_id += 1;
+        TaskState {
+            id,
+            path,
+            size,
+            ..TaskState::default()
+        }
+    }
+
     pub fn handle_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::ScanStart => {
@@ -137,7 +197,9 @@ impl App {
                 self.done = 0;
                 self.total = 0;
                 self.stats = Stats::default();
-                self.recent_failures.clear();
+                self.rows = Default::default();
+                self.nav = Navigation::default();
+                self.round_started_at = None;
                 self.scanning = true;
                 self.scan_dirs = 0;
             }
@@ -147,60 +209,87 @@ impl App {
             AppEvent::ScanDone => {
                 self.scanning = false;
             }
-            AppEvent::RoundStart { total } => {
-                self.total = total;
+            AppEvent::RoundStart { files } => {
+                self.total = files.len();
                 self.done = 0;
                 self.round_started_at = Some(Instant::now());
                 self.round_active = true;
-                self.tasks.clear();
+                self.rows = Default::default();
+                self.next_id = 1;
+                for (path, size) in files {
+                    let task = self.new_task(path, size);
+                    self.rows[Status::Pending as usize].push_back(task);
+                }
                 self.stats = Stats::default();
                 self.last_round = None;
             }
-            AppEvent::FileStart { filename } => {
-                self.tasks.push(TaskState {
-                    filename,
-                    attributes: None,
-                    stage: None,
-                });
+            AppEvent::FileStart { path, size } => {
+                // 扫描任务按入队顺序启动，监视任务则直接进入运行栏。
+                let pending = &mut self.rows[Status::Pending as usize];
+                let index = pending.iter().position(|t| t.path == path);
+                let task = index
+                    .and_then(|i| pending.remove(i))
+                    .unwrap_or_else(|| self.new_task(path, size));
+                let target = self.running().len();
+                self.rows[Status::Running as usize].push_back(task);
+                self.nav
+                    .transition(Status::Pending, index, Status::Running, target);
             }
-            AppEvent::FileAttributes { filename, label } => {
-                if let Some(task) = self
-                    .tasks
+            AppEvent::FileAttributes {
+                path,
+                label,
+                number,
+            } => {
+                if let Some(task) = self.rows[Status::Running as usize]
                     .iter_mut()
-                    .find(|t| t.filename == filename && t.attributes.is_none())
+                    .find(|t| t.path == path)
                 {
                     task.attributes = Some(label);
+                    task.number = number;
                 }
             }
-            AppEvent::FileStage { filename, stage } => {
-                if let Some(task) = self.tasks.iter_mut().find(|t| t.filename == filename) {
+            AppEvent::FileStage { path, stage } => {
+                if let Some(task) = self.rows[Status::Running as usize]
+                    .iter_mut()
+                    .find(|t| t.path == path)
+                {
                     task.stage = Some(stage);
                 }
             }
             AppEvent::FileDone {
-                filename,
+                path,
                 status,
                 reason,
+                output,
             } => {
-                // 只移除第一个同名任务：不同目录的同名文件各自独立计数
-                if let Some(idx) = self.tasks.iter().position(|t| t.filename == filename) {
-                    self.tasks.swap_remove(idx);
-                }
+                let running = &mut self.rows[Status::Running as usize];
+                let index = running.iter().position(|t| t.path == path);
+                let mut task = index
+                    .and_then(|i| running.remove(i))
+                    .unwrap_or_else(|| self.new_task(path, 0));
+                task.output = output;
+                task.reason = reason;
                 self.done += 1;
-                match status {
-                    FileStatus::Success => self.stats.success += 1,
-                    FileStatus::Skipped => self.stats.skipped += 1,
+                let status = match status {
+                    FileStatus::Success => {
+                        self.stats.success += 1;
+                        Status::Done
+                    }
+                    FileStatus::Skipped => {
+                        self.stats.skipped += 1;
+                        Status::Skipped
+                    }
                     FileStatus::Failed => {
                         self.stats.failed += 1;
-                        self.recent_failures.push_back((
-                            filename,
-                            reason.unwrap_or_else(|| "未知原因".to_string()),
-                        ));
-                        while self.recent_failures.len() > RECENT_FAILURES_MAX {
-                            self.recent_failures.pop_front();
-                        }
+                        Status::Failed
                     }
+                };
+                let history = &mut self.rows[status as usize];
+                history.push_front(task);
+                if self.mode == RunMode::Watch {
+                    history.truncate(WATCH_HISTORY_MAX);
                 }
+                self.nav.transition(Status::Running, index, status, 0);
             }
             AppEvent::RoundDone {
                 success,
@@ -209,7 +298,7 @@ impl App {
                 interrupted,
             } => {
                 self.round_active = false;
-                self.tasks.clear();
+                self.rows[Status::Running as usize].clear();
                 self.stats = Stats {
                     success,
                     skipped,
@@ -270,7 +359,7 @@ impl App {
 
     /// watch 模式没有轮次概念：有活动任务即视为处理中。
     pub fn watch_processing(&self) -> bool {
-        !self.round_active && !self.scanning && !self.tasks.is_empty()
+        !self.round_active && !self.scanning && !self.running().is_empty()
     }
 
     /// 会话运行时长（秒）。
@@ -278,38 +367,22 @@ impl App {
         self.started_at.elapsed().as_secs()
     }
 
-    /// 日志向上滚动一行（查看更早的内容）。
-    pub fn scroll_logs_up(&mut self) {
-        let max_offset = self.logs.len().saturating_sub(1);
-        if self.log_scroll_offset < max_offset {
-            self.log_scroll_offset += 1;
+    pub fn scroll_logs(&mut self, delta: isize) {
+        self.log_scroll_offset = self
+            .log_scroll_offset
+            .saturating_add_signed(delta)
+            .min(self.logs.len().saturating_sub(1));
+    }
+}
+
+#[cfg(test)]
+impl AppEvent {
+    pub fn round(total: usize) -> Self {
+        Self::RoundStart {
+            files: (0..total)
+                .map(|i| (format!("file{i}.mp4").into(), 0))
+                .collect(),
         }
-    }
-
-    /// 日志向下滚动一行；回到 0 时恢复跟随最新。
-    pub fn scroll_logs_down(&mut self) {
-        self.log_scroll_offset = self.log_scroll_offset.saturating_sub(1);
-    }
-
-    /// 日志向上翻页。
-    pub fn scroll_logs_page_up(&mut self) {
-        let max_offset = self.logs.len().saturating_sub(1);
-        self.log_scroll_offset = (self.log_scroll_offset + LOG_PAGE_SCROLL).min(max_offset);
-    }
-
-    /// 日志向下翻页。
-    pub fn scroll_logs_page_down(&mut self) {
-        self.log_scroll_offset = self.log_scroll_offset.saturating_sub(LOG_PAGE_SCROLL);
-    }
-
-    /// 日志跳到最旧一条。
-    pub fn scroll_logs_top(&mut self) {
-        self.log_scroll_offset = self.logs.len().saturating_sub(1);
-    }
-
-    /// 日志回到最新并恢复跟随。
-    pub fn scroll_logs_bottom(&mut self) {
-        self.log_scroll_offset = 0;
     }
 }
 
@@ -320,17 +393,18 @@ mod tests {
     use chrono::Local;
     use tracing::Level;
 
-    use super::{App, Stats, LOG_BUFFER_MAX, RECENT_FAILURES_MAX, SPINNER_FRAMES};
+    use super::{App, Stats, Status, LOG_BUFFER_MAX, SPINNER_FRAMES, WATCH_HISTORY_MAX};
+    use crate::config::RunMode;
     use crate::tui::event::{AppEvent, FileStatus, Stage};
 
     fn app() -> App {
-        App::new("单次扫描", "http://localhost:8080".into())
+        App::new(RunMode::Once, "http://localhost:8080".into())
     }
 
     #[test]
     fn test_app_round_summary_restores_counts_after_missing_events() {
         let mut app = app();
-        app.handle_event(AppEvent::RoundStart { total: 5 });
+        app.handle_event(AppEvent::round(5));
         app.handle_event(AppEvent::RoundDone {
             success: 2,
             skipped: 1,
@@ -364,12 +438,14 @@ mod tests {
     #[test]
     fn test_round_resets_state() {
         let mut app = app();
-        app.handle_event(AppEvent::RoundStart { total: 10 });
+        app.handle_event(AppEvent::round(10));
         app.handle_event(AppEvent::FileStart {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            output: None,
             status: FileStatus::Skipped,
             reason: None,
         });
@@ -377,10 +453,10 @@ mod tests {
         assert_eq!(app.stats.skipped, 1);
 
         // 新一轮应清零
-        app.handle_event(AppEvent::RoundStart { total: 4 });
+        app.handle_event(AppEvent::round(4));
         assert_eq!(app.total, 4);
         assert_eq!(app.done, 0);
-        assert!(app.tasks.is_empty());
+        assert!(app.running().is_empty());
         assert_eq!(app.stats, Stats::default());
         assert!(app.round_active);
     }
@@ -388,65 +464,75 @@ mod tests {
     #[test]
     fn test_task_lifecycle_and_stats() {
         let mut app = app();
-        app.handle_event(AppEvent::RoundStart { total: 3 });
+        app.handle_event(AppEvent::round(3));
         app.handle_event(AppEvent::FileStart {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+            size: 0,
         });
-        assert_eq!(app.tasks.len(), 1);
-        assert!(app.tasks[0].stage.is_none());
+        assert_eq!(app.running().len(), 1);
+        assert!(app.running()[0].stage.is_none());
 
         app.handle_event(AppEvent::FileStage {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+
             stage: Stage::Search,
         });
-        assert_eq!(app.tasks[0].stage, Some(Stage::Search));
+        assert_eq!(app.running()[0].stage, Some(Stage::Search));
 
         app.handle_event(AppEvent::FileStage {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+
             stage: Stage::Move,
         });
-        assert_eq!(app.tasks[0].stage, Some(Stage::Move));
+        assert_eq!(app.running()[0].stage, Some(Stage::Move));
 
         app.handle_event(AppEvent::FileDone {
-            filename: "SSIS-001.mp4".into(),
+            path: "SSIS-001.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
-        assert!(app.tasks.is_empty());
+        assert!(app.running().is_empty());
         assert_eq!(app.done, 1);
         assert_eq!(app.stats.success, 1);
 
         // 未知文件的 stage 事件不应插入新任务
         app.handle_event(AppEvent::FileStage {
-            filename: "ghost.mp4".into(),
+            path: "ghost.mp4".into(),
+
             stage: Stage::Detail,
         });
-        assert!(app.tasks.is_empty());
+        assert!(app.running().is_empty());
     }
 
     #[test]
     fn test_failed_status_counts() {
         let mut app = app();
-        app.handle_event(AppEvent::RoundStart { total: 1 });
+        app.handle_event(AppEvent::round(1));
         app.handle_event(AppEvent::FileStart {
-            filename: "bad.mp4".into(),
+            path: "bad.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "bad.mp4".into(),
+            path: "bad.mp4".into(),
+            output: None,
             status: FileStatus::Failed,
             reason: Some("网络超时".into()),
         });
         assert_eq!(app.stats.failed, 1);
         assert_eq!(app.done, 1);
-        assert_eq!(app.recent_failures.len(), 1);
-        assert_eq!(app.recent_failures[0].0, "bad.mp4");
-        assert_eq!(app.recent_failures[0].1, "网络超时");
+        assert_eq!(app.list(Status::Failed).len(), 1);
+        assert_eq!(app.list(Status::Failed)[0].filename(), "bad.mp4");
+        assert_eq!(
+            app.list(Status::Failed)[0].reason.as_deref(),
+            Some("网络超时")
+        );
     }
 
     #[test]
     fn test_round_done_summary() {
         let mut app = app();
-        app.handle_event(AppEvent::RoundStart { total: 2 });
+        app.handle_event(AppEvent::round(2));
         assert!(app.round_active);
         app.handle_event(AppEvent::RoundDone {
             success: 1,
@@ -488,12 +574,12 @@ mod tests {
         }
         assert_eq!(app.log_scroll_offset, 0);
         for _ in 0..20 {
-            app.scroll_logs_up();
+            app.scroll_logs(1);
         }
         // 最大只能滚到第一条
         assert_eq!(app.log_scroll_offset, 9);
         for _ in 0..20 {
-            app.scroll_logs_down();
+            app.scroll_logs(-1);
         }
         assert_eq!(app.log_scroll_offset, 0);
     }
@@ -522,11 +608,12 @@ mod tests {
         let mut app = app();
         assert_eq!(app.eta_secs(), None);
 
-        app.handle_event(AppEvent::RoundStart { total: 10 });
+        app.handle_event(AppEvent::round(10));
         assert_eq!(app.eta_secs(), None); // done == 0
 
         app.handle_event(AppEvent::FileDone {
-            filename: "x.mp4".into(),
+            path: "x.mp4".into(),
+            output: None,
             status: FileStatus::Skipped,
             reason: None,
         });
@@ -535,7 +622,8 @@ mod tests {
         // 全部完成后不再估算
         for i in 0..9 {
             app.handle_event(AppEvent::FileDone {
-                filename: format!("f{i}.mp4"),
+                path: format!("f{i}.mp4").into(),
+                output: None,
                 status: FileStatus::Skipped,
                 reason: None,
             });
@@ -545,7 +633,7 @@ mod tests {
 
     #[test]
     fn test_watch_ready_and_next_schedule() {
-        let mut app = App::new("文件监视", "srv".into());
+        let mut app = App::new(RunMode::Watch, "srv".into());
         app.handle_event(AppEvent::WatchReady {
             path: PathBuf::from("D:/videos"),
         });
@@ -561,59 +649,51 @@ mod tests {
         // 不同目录的同名文件：一次 FileDone 只结束一个任务
         let mut app = app();
         app.handle_event(AppEvent::FileStart {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileStart {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileDone {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
-        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(app.running().len(), 1);
         assert_eq!(app.done, 1);
     }
 
     #[test]
-    fn test_recent_failures_capped() {
-        let mut app = app();
-        for i in 0..(RECENT_FAILURES_MAX + 2) {
+    fn test_app_watch_history_capped() {
+        let mut app = App::new(RunMode::Watch, "srv".into());
+        for i in 0..WATCH_HISTORY_MAX + 2 {
             app.handle_event(AppEvent::FileDone {
-                filename: format!("f{i}.mp4"),
+                path: format!("f{i}.mp4").into(),
+                output: None,
                 status: FileStatus::Failed,
-                reason: Some(format!("原因{i}")),
+                reason: None,
             });
         }
-        assert_eq!(app.recent_failures.len(), RECENT_FAILURES_MAX);
-        // 最旧的被挤出，保留最近几条
-        let names: Vec<&str> = app
-            .recent_failures
-            .iter()
-            .map(|(n, _)| n.as_str())
-            .collect();
-        assert_eq!(
-            names[0],
-            format!("f{}.mp4", RECENT_FAILURES_MAX - 1).as_str()
-        );
-        // 失败无原因时使用占位文本
-        app.handle_event(AppEvent::FileDone {
-            filename: "g.mp4".into(),
-            status: FileStatus::Failed,
-            reason: None,
-        });
-        assert_eq!(app.recent_failures.back().unwrap().1, "未知原因");
+        let rows = app.list(Status::Failed);
+        assert_eq!(rows.len(), WATCH_HISTORY_MAX);
+        assert_eq!(rows.back().unwrap().filename(), "f2.mp4");
+        assert_eq!(app.stats.failed as usize, WATCH_HISTORY_MAX + 2);
     }
 
     #[test]
     fn test_round_done_interrupted_clears_tasks() {
         let mut app = app();
-        app.handle_event(AppEvent::RoundStart { total: 5 });
+        app.handle_event(AppEvent::round(5));
         app.handle_event(AppEvent::FileStart {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::FileStart {
-            filename: "b.mp4".into(),
+            path: "b.mp4".into(),
+            size: 0,
         });
         app.handle_event(AppEvent::RoundDone {
             success: 1,
@@ -622,29 +702,32 @@ mod tests {
             interrupted: true,
         });
         assert!(!app.round_active);
-        assert!(app.tasks.is_empty());
+        assert!(app.running().is_empty());
         assert!(app.last_round.as_ref().unwrap().interrupted);
     }
 
     #[test]
     fn test_watch_processing_state() {
-        let mut app = App::new("文件监视", "srv".into());
+        let mut app = App::new(RunMode::Watch, "srv".into());
         assert!(!app.watch_processing());
         app.handle_event(AppEvent::FileStart {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            size: 0,
         });
         assert!(app.watch_processing());
         app.handle_event(AppEvent::FileDone {
-            filename: "a.mp4".into(),
+            path: "a.mp4".into(),
+            output: None,
             status: FileStatus::Success,
             reason: None,
         });
         assert!(!app.watch_processing());
 
         // 轮次进行中不属于 watch 处理态
-        app.handle_event(AppEvent::RoundStart { total: 2 });
+        app.handle_event(AppEvent::round(2));
         app.handle_event(AppEvent::FileStart {
-            filename: "b.mp4".into(),
+            path: "b.mp4".into(),
+            size: 0,
         });
         assert!(!app.watch_processing());
     }
@@ -668,21 +751,21 @@ mod tests {
                 message: format!("m{i}"),
             });
         }
-        app.scroll_logs_page_up();
+        app.scroll_logs(10);
         assert_eq!(app.log_scroll_offset, 10);
-        app.scroll_logs_page_up();
+        app.scroll_logs(10);
         assert_eq!(app.log_scroll_offset, 20);
-        app.scroll_logs_top();
+        app.scroll_logs(isize::MAX);
         assert_eq!(app.log_scroll_offset, 29);
-        app.scroll_logs_page_down();
+        app.scroll_logs(-10);
         assert_eq!(app.log_scroll_offset, 19);
-        app.scroll_logs_bottom();
+        app.scroll_logs(isize::MIN);
         assert_eq!(app.log_scroll_offset, 0);
     }
 
     #[test]
     fn test_with_meta_sets_display_fields() {
-        let app = App::new("单次扫描", "srv".into()).with_meta(true, 8);
+        let app = App::new(RunMode::Once, "srv".into()).with_meta(true, 8);
         assert!(app.dry_run);
         assert_eq!(app.concurrency, 8);
         assert!(app.elapsed_secs() < 5);

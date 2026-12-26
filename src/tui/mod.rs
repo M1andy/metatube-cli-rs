@@ -2,7 +2,9 @@
 /// 渲染线程独占终端，通过 mpsc 通道消费业务事件；
 /// 退出（完成/按键）时恢复终端——alt-screen 整体消失，终端历史零残留。
 pub mod app;
+mod desktop;
 pub mod event;
+mod input;
 pub mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +12,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::Event;
 use ratatui::DefaultTerminal;
 use tracing::error;
 
@@ -55,7 +57,7 @@ pub fn render_loop(
         }
         app.tick = app.tick.wrapping_add(1);
 
-        // 键盘事件（非阻塞扫描，只处理按下）
+        // 键盘事件（非阻塞扫描，导航允许连续按键）
         while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
             dirty = true;
             let event = match crossterm::event::read() {
@@ -70,50 +72,17 @@ pub fn render_loop(
             let Event::Key(key) = event else {
                 continue;
             };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-
-            // 帮助浮层打开时：仅响应关闭浮层，其余按键不透传
-            if app.show_help
-                && !matches!(key.code, KeyCode::Char('q'))
-                && !(key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
-                if matches!(key.code, KeyCode::Char('?') | KeyCode::Esc) {
-                    app.show_help = false;
-                }
-                continue;
-            }
-
-            let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL));
-            if quit {
-                app.exit = true;
-                quit_flag.store(true, Ordering::SeqCst);
-            } else {
-                match key.code {
-                    KeyCode::Up => app.scroll_logs_up(),
-                    KeyCode::Down => app.scroll_logs_down(),
-                    KeyCode::PageUp => app.scroll_logs_page_up(),
-                    KeyCode::PageDown => app.scroll_logs_page_down(),
-                    KeyCode::Home => app.scroll_logs_top(),
-                    KeyCode::End => app.scroll_logs_bottom(),
-                    KeyCode::Char('?') => app.show_help = true,
-                    _ => {}
-                }
-            }
+            app.handle_key(key);
         }
 
         let second = app.elapsed_secs();
-        dirty |= app.scanning || !app.tasks.is_empty() || second != last_second;
+        dirty |= app.scanning || !app.running().is_empty() || second != last_second;
         if app.exit || !dirty {
             continue;
         }
         last_second = second;
         dirty = false;
-        if let Err(e) = terminal.draw(|f| ui::render(&app, f)) {
+        if let Err(e) = terminal.draw(|f| ui::render(&mut app, f)) {
             error!("TUI 渲染失败: {}", e);
             app.exit = true;
         }

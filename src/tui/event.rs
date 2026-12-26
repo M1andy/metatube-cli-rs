@@ -7,6 +7,8 @@ use std::sync::mpsc::SyncSender;
 use chrono::{DateTime, Local};
 use tracing::Level;
 
+use crate::scanner::VideoFile;
+
 /// 单个文件的处理阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -44,22 +46,25 @@ pub enum AppEvent {
     },
     ScanDone,
     RoundStart {
-        total: usize,
+        files: Vec<(PathBuf, u64)>,
     },
     FileStart {
-        filename: String,
+        path: PathBuf,
+        size: u64,
     },
     FileAttributes {
-        filename: String,
+        path: PathBuf,
         label: String,
+        number: String,
     },
     FileStage {
-        filename: String,
+        path: PathBuf,
         stage: Stage,
     },
     FileDone {
-        filename: String,
+        path: PathBuf,
         status: FileStatus,
+        output: Option<PathBuf>,
         /// 失败时的原因摘要（完整原因经 tracing 日志进入日志面板）。
         reason: Option<String>,
     },
@@ -90,6 +95,9 @@ pub enum AppEvent {
 /// 业务进度上报接口。
 pub trait Reporter: Send + Sync {
     fn emit(&self, event: AppEvent);
+
+    /// 纯文本模式无需复制整批路径。
+    fn start_round(&self, _files: &[VideoFile]) {}
 }
 
 /// 失败原因摘要的最大字符数。
@@ -120,6 +128,12 @@ impl ChannelReporter {
 }
 
 impl Reporter for ChannelReporter {
+    fn start_round(&self, files: &[VideoFile]) {
+        self.emit(AppEvent::RoundStart {
+            files: files.iter().map(|f| (f.path.clone(), f.size)).collect(),
+        });
+    }
+
     fn emit(&self, event: AppEvent) {
         match event {
             AppEvent::ScanProgress { .. } | AppEvent::FileStage { .. } | AppEvent::Log { .. } => {

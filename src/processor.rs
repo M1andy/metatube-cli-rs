@@ -57,14 +57,16 @@ impl<'a> Processor<'a> {
     pub async fn process(&self, video: VideoFile) -> FileStatus {
         let filename = video.filename.clone();
         self.reporter.emit(AppEvent::FileStart {
-            filename: filename.clone(),
+            path: video.path.clone(),
+            size: video.size,
         });
         let source = match naming::parse(&video.path) {
             Ok(source) => source,
             Err(err) => {
                 warn!("{filename} 解析失败，保留源文件: {err:#}");
                 self.reporter.emit(AppEvent::FileDone {
-                    filename,
+                    path: video.path,
+                    output: None,
                     status: FileStatus::Skipped,
                     reason: Some(failure_reason(&err)),
                 });
@@ -79,7 +81,8 @@ impl<'a> Processor<'a> {
         };
         info!("{filename} [{label}] {action} {}", source.search_number);
         self.reporter.emit(AppEvent::FileAttributes {
-            filename: filename.clone(),
+            path: video.path.clone(),
+            number: source.search_number.clone(),
             label,
         });
         debug!("命中规则: {:?}", source.matched_rules);
@@ -117,7 +120,8 @@ impl<'a> Processor<'a> {
             }
         };
         self.reporter.emit(AppEvent::FileDone {
-            filename,
+            path: video.path,
+            output: result.as_ref().ok().cloned(),
             status,
             reason: result.as_ref().err().map(failure_reason),
         });
@@ -133,7 +137,7 @@ impl<'a> Processor<'a> {
         }
 
         reporter.emit(AppEvent::FileStage {
-            filename: video.filename.clone(),
+            path: video.path.clone(),
             stage: Stage::Search,
         });
         let search_result = client.search_movie(id).await?;
@@ -143,7 +147,7 @@ impl<'a> Processor<'a> {
         );
 
         reporter.emit(AppEvent::FileStage {
-            filename: video.filename.clone(),
+            path: video.path.clone(),
             stage: Stage::Detail,
         });
         let movie_info = client
@@ -153,7 +157,7 @@ impl<'a> Processor<'a> {
         let movie_number = number::strip_censor_marker(&movie_info.number);
 
         reporter.emit(AppEvent::FileStage {
-            filename: video.filename.clone(),
+            path: video.path.clone(),
             stage: Stage::Normalize,
         });
         let actresses = normalize_actresses(client, movie_info.actors, config).await;
@@ -193,7 +197,7 @@ impl<'a> Processor<'a> {
             Ok(dest.clone())
         } else {
             self.reporter.emit(AppEvent::FileStage {
-                filename: video.filename.clone(),
+                path: video.path.clone(),
                 stage: Stage::Move,
             });
             archive::move_video(video.path.clone(), dest.clone()).await
@@ -245,7 +249,7 @@ pub async fn run(
     reporter.emit(AppEvent::ScanDone);
     let total = videos.len();
     info!("→ 找到 {} 个视频文件，开始处理...", total);
-    reporter.emit(AppEvent::RoundStart { total });
+    reporter.start_round(&videos);
 
     // 只在有可用并发槽位时创建 future，按完成顺序消费结果。
     let mut pending = stream::iter(videos)
