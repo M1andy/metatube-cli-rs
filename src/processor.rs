@@ -30,6 +30,7 @@ pub struct Processor<'a> {
     config: &'a Config,
     client: Client,
     reporter: Arc<dyn Reporter>,
+    parts: naming::Parts,
 }
 
 impl<'a> Processor<'a> {
@@ -43,7 +44,13 @@ impl<'a> Processor<'a> {
             config,
             client,
             reporter,
+            parts: naming::Parts::default(),
         })
+    }
+
+    /// 等同批任务都完成后检查分段，避免把并发处理中的第一段误报为缺失。
+    pub fn check_parts(&self) {
+        self.parts.check();
     }
 
     #[instrument(skip_all, fields(file = %video.path.display()))]
@@ -64,12 +71,17 @@ impl<'a> Processor<'a> {
                 return FileStatus::Skipped;
             }
         };
-        let label = source.label();
+        let label = source.display_label();
+        let action = if source.local() {
+            "本地归档"
+        } else {
+            "搜索番号"
+        };
+        info!("{filename} [{label}] {action} {}", source.search_number);
         self.reporter.emit(AppEvent::FileAttributes {
             filename: filename.clone(),
-            label: label.to_owned(),
+            label,
         });
-        info!("{filename} [{}] 搜索番号 {}", label, source.search_number);
         debug!("命中规则: {:?}", source.matched_rules);
         let result = std::panic::AssertUnwindSafe(self.organize(&video, &source))
             .catch_unwind()
@@ -87,7 +99,7 @@ impl<'a> Processor<'a> {
             }
             Err(err) if matches!(err.downcast_ref::<Error>(), Some(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists) =>
             {
-                warn!("目标已存在，保留原文件: {}", video.path.display());
+                warn!("目标或分段已存在，保留原文件: {}", video.path.display());
                 FileStatus::Skipped
             }
             Err(err) => {
@@ -112,15 +124,10 @@ impl<'a> Processor<'a> {
         status
     }
 
-    async fn organize(
-        &self,
-        video: &VideoFile,
-        source: &naming::Source,
-    ) -> anyhow::Result<PathBuf> {
+    async fn lookup(&self, video: &VideoFile, id: &str) -> anyhow::Result<(String, String)> {
         let client = &self.client;
         let reporter = &self.reporter;
         let config = self.config;
-        let id = &source.search_number;
         if id.is_empty() {
             return Err(Error::IdExtraction(video.filename.clone()).into());
         }
@@ -156,22 +163,45 @@ impl<'a> Processor<'a> {
         }
 
         let actress_dir = actress_group_dir(&actresses, &config.unknown_actress_dir);
-        let dest = naming::destination(
-            &config.jav_output,
-            &actress_dir,
-            &movie_number,
-            &video.path,
-            source,
-        )?;
+        Ok((movie_number, actress_dir))
+    }
 
-        if config.dry_run {
-            return Ok(dest);
+    async fn organize(
+        &self,
+        video: &VideoFile,
+        source: &naming::Source,
+    ) -> anyhow::Result<PathBuf> {
+        let config = self.config;
+        let dest = if source.local() {
+            naming::destination(
+                &config.jav_output,
+                "",
+                &source.search_number,
+                &video.path,
+                source,
+            )?
+        } else {
+            let (number, actors) = self.lookup(video, &source.search_number).await?;
+            naming::destination(&config.jav_output, &actors, &number, &video.path, source)?
+        };
+
+        let dir = dest.parent().expect("归档路径包含文件名");
+        if source.local() && !self.parts.reserve(source, dir).await? {
+            return Err(Error::Io(std::io::ErrorKind::AlreadyExists.into()).into());
         }
-        reporter.emit(AppEvent::FileStage {
-            filename: video.filename.clone(),
-            stage: Stage::Move,
-        });
-        archive::move_video(video.path.clone(), dest).await
+        let result = if config.dry_run {
+            Ok(dest.clone())
+        } else {
+            self.reporter.emit(AppEvent::FileStage {
+                filename: video.filename.clone(),
+                stage: Stage::Move,
+            });
+            archive::move_video(video.path.clone(), dest.clone()).await
+        };
+        if source.local() {
+            self.parts.finish(source, dir, result.is_ok());
+        }
+        result
     }
 }
 
@@ -236,6 +266,9 @@ pub async fn run(
             }
         }
     };
+    if !interrupted {
+        processor.check_parts();
+    }
     reporter.emit(AppEvent::RoundDone {
         success,
         skipped,

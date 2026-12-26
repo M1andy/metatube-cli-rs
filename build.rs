@@ -10,7 +10,19 @@ use serde::Deserialize;
 #[path = "src/naming/schema.rs"]
 mod schema;
 
-use schema::{Capture, Component, Profile, Rule, Rules, Value};
+use schema::{Capture, Component, Profile, Rule, Rules, Series, Value};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeriesFile {
+    name: String,
+    enabled: Option<bool>,
+    pattern: String,
+    number: String,
+    directory: String,
+    #[serde(default)]
+    rules: Vec<Input>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,9 +141,12 @@ fn validate_output(profile: &Profile, fields: &BTreeMap<String, bool>) -> Result
         !output.filename.contains(['/', '\\']) && output.filename.ends_with(".{ext}"),
         "文件名必须以 .{{ext}} 结尾且不能包含路径分隔符"
     );
+    validate_directory(&output.directory)
+}
+
+fn validate_directory(directory: &str) -> Result<()> {
     ensure!(
-        output
-            .directory
+        directory
             .split('/')
             .all(|p| !matches!(p, "" | "." | "..") && !p.contains(['\\', ':'])),
         "目录模板必须使用相对路径"
@@ -139,19 +154,15 @@ fn validate_output(profile: &Profile, fields: &BTreeMap<String, bool>) -> Result
     Ok(())
 }
 
-fn main() -> Result<()> {
-    println!("cargo:rerun-if-changed=rules");
+fn compile_inputs(
+    files: Vec<(PathBuf, Vec<Input>)>,
+    fields: &mut BTreeMap<String, bool>,
+) -> Result<Vec<Rule>> {
     let mut names = BTreeSet::new();
     let mut patterns = BTreeSet::new();
-    let mut fields = BTreeMap::from([
-        ("decoded".to_owned(), true),
-        ("subtitled".to_owned(), true),
-        ("part".to_owned(), false),
-        ("copy".to_owned(), false),
-    ]);
     let mut inputs = Vec::new();
-    for path in files("rules/input")? {
-        for input in read::<InputFile>(&path)?.rules {
+    for (path, definitions) in files {
+        for input in definitions {
             if input.enabled == Some(false) {
                 continue;
             }
@@ -183,12 +194,80 @@ fn main() -> Result<()> {
         }
     }
     inputs.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+    Ok(inputs.into_iter().map(|(_, rule)| rule).collect())
+}
+
+fn compile_series(
+    path: PathBuf,
+    file: SeriesFile,
+    fields: &mut BTreeMap<String, bool>,
+) -> Result<Series> {
+    let pattern = format!("(?i){}", file.pattern);
+    let re = Regex::new(&pattern)?;
+    ensure!(
+        !file.name.trim().is_empty() && re.capture_names().flatten().any(|n| n == "series_id"),
+        "系列必须有名称和 series_id 捕获组"
+    );
+    check_template(&file.number, &BTreeSet::from(["series_id"]))?;
+    ensure!(
+        file.number.contains("{series_id}") && !file.number.contains(['/', '\\', ':']),
+        "系列番号必须包含 {{series_id}} 且不含路径分隔符"
+    );
+    check_template(&file.directory, &BTreeSet::from(["number"]))?;
+    validate_directory(&file.directory)?;
+    Ok(Series {
+        name: file.name,
+        pattern,
+        number: file.number,
+        directory: file.directory,
+        rules: compile_inputs(vec![(path, file.rules)], fields)?,
+    })
+}
+
+fn main() -> Result<()> {
+    println!("cargo:rerun-if-changed=rules");
+    let mut fields = BTreeMap::from([
+        ("decoded".to_owned(), true),
+        ("subtitled".to_owned(), true),
+        ("part".to_owned(), false),
+        ("copy".to_owned(), false),
+        ("series".to_owned(), false),
+        ("series_id".to_owned(), false),
+    ]);
+    let mut definitions = Vec::new();
+    for path in files("rules/input")? {
+        let file = read::<InputFile>(&path)?;
+        definitions.push((path, file.rules));
+    }
+    let input = compile_inputs(definitions, &mut fields)?;
+    let mut series = Vec::new();
+    let mut names = BTreeSet::new();
+    let series_files = if Path::new("rules/series").try_exists()? {
+        files("rules/series")?
+    } else {
+        Vec::new()
+    };
+    for path in series_files {
+        let file = read::<SeriesFile>(&path)?;
+        if file.enabled != Some(false) {
+            ensure!(
+                names.insert(file.name.to_lowercase()),
+                "重复系列 {}",
+                file.name
+            );
+            series.push(
+                compile_series(path.clone(), file, &mut fields)
+                    .with_context(|| path.display().to_string())?,
+            );
+        }
+    }
     let outputs = files("rules/output")?;
     ensure!(outputs.len() == 1, "rules/output 需要一个命名模板文件");
     let profile = read(&outputs[0])?;
     validate_output(&profile, &fields).with_context(|| outputs[0].display().to_string())?;
     let rules = Rules {
-        input: inputs.into_iter().map(|(_, rule)| rule).collect(),
+        input,
+        series,
         profile,
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").context("缺少 OUT_DIR")?);

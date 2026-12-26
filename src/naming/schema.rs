@@ -59,7 +59,18 @@ pub struct Profile {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Series {
+    pub name: String,
+    pub pattern: String,
+    pub number: String,
+    pub directory: String,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Rules {
     pub input: Vec<Rule>,
+    pub series: Vec<Series>,
     pub profile: Profile,
 }

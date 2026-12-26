@@ -11,7 +11,7 @@ cargo build --locked --release
 cargo run --locked --release -- --jav-download ./downloads --jav-output ./library --dry-run
 ```
 
-`--dry-run` 仍会向服务查询元数据。它只预览下载目录中的文件，不会回迁失败文件或写入归档。默认不限制视频大小。要沿用原来的 300 MiB 门槛，可设置 `--min-size-mb 300`。
+`--dry-run` 只预览下载目录中的文件，不会回迁失败文件或写入归档。普通影片仍需查询服务，FC2 在本地识别。默认不限制视频大小。要沿用原来的 300 MiB 门槛，可设置 `--min-size-mb 300`。
 
 ## 配置
 
@@ -51,9 +51,26 @@ unknown_actress_dir = "1-未知演员"
 
 字幕和解码标记可以叠加，顺序不限。分段或副本编号有冲突时跳过并保留源文件。例如 `-CD1-Part2` 会被跳过，`-CD1-Part1` 只生成一个 ` - Part 1`。未识别的末尾标记会停止向左提取。
 
+### FC2 本地归档
+
+以 `FC2-`、`FC-2-`、`FC2PPV-`、`FC2-PPV-` 或 `FC2_PPV_` 等格式开头的数字番号统一归档到 `{jav_output}/FC2/FC2-{数字}/`，保留编号前导零。无需搜索影片、查询演员或访问 MetaTube。仅有 FC2 前缀不会设置已解码或有字幕属性。
+
+| 输入 | 归档文件 |
+| --- | --- |
+| `FC2-0012345-1.mp4` | `FC2-0012345 - Original - Part 1.mp4` |
+| `FC2_PPV_0012345_02.mp4` | `FC2-0012345 - Original - Part 2.mp4` |
+| `FC2PPV-0012345-C-LTX-1.mp4` | `FC2-0012345 - Restored-C - Part 1.mp4` |
+| `FC2-PPV-0012345-2-C_restored.mp4` | `FC2-0012345 - Restored-C - Part 2.mp4` |
+
+FC2 支持用 `-` 或 `_` 连接 1–99 的分段号，也接受 `01` 至 `09`。可使用 `CD`、`Part`、`Disc`、`Disk`、`PT` 等标记。字幕、解码和分段可以交换顺序。字母后缀不会被推断为分段。
+
+分段可单独到达。程序按番号、字幕、解码和副本分组，结合已有归档核对分段。同一组内分段号重复时即使扩展名不同也会跳过并保留源文件。发现缺段或未标分段的文件与分段文件并存时只记录警告，保留原有编号。普通影片继续按演员归档。
+
 ### 编译内置规则
 
-`build.rs` 在构建时收集 [输入规则](rules/input) 和 [输出模板](rules/output/jellyfin.toml)，校验后嵌入程序。发布时只需分发可执行文件。运行时不读取 `rules/`。修改、增删规则后执行 `cargo build --locked --release`，再用新程序的 `--dry-run` 检查归档路径。
+`build.rs` 在构建时收集 [输入规则](rules/input)、[本地系列规则](rules/series/fc2.toml) 和 [输出模板](rules/output/jellyfin.toml)，校验后嵌入程序。发布时只需分发可执行文件。运行时不读取 `rules/`。修改、增删规则后执行 `cargo build --locked --release`，再用新程序的 `--dry-run` 检查归档路径。
+
+`rules/series/*.toml` 按文件名顺序匹配，首个命中的系列使用 `series_id` 捕获组生成本地番号。只在编号之后解析标记，每轮优先匹配系列内的 `[[rules]]`，再尝试公共输入规则。系列的 `directory` 指定归档目录，文件名沿用公共模板。将 `enabled` 设为 `false` 后重新编译可恢复普通查询流程。
 
 例如要将 `-XYZ` 也标为已解码，新增 `rules/input/xyz.toml`，写入以下内容。
 
@@ -67,7 +84,7 @@ set = { decoded = true }
 
 - `suffix` 接受 `-`、`_`、`.` 分隔符，`suffix_literal` 包含分隔符原文，`regex` 使用带命名组的正则。默认忽略大小写，匹配文件名去掉扩展名后的末尾。
 - 规则名必须唯一。`priority` 默认为 0，数值越大越先匹配。同优先级按文件名和文件内声明顺序匹配。默认每次剥离一个后缀，再从头匹配。`consume = false` 表示保留匹配内容并停止提取，`enabled = false` 可禁用一条规则。
-- `set` 设置布尔值、文本或非负整数，`capture` 支持 `integer`、`uppercase` 和 `text`。正则中的 `keep` 组指定保留到哪个位置，示例见 [FC2 分段规则](rules/input/part.toml)。
+- `set` 设置布尔值、文本或非负整数，`capture` 支持 `integer`、`uppercase` 和 `text`。正则中的 `keep` 组指定保留到哪个位置，示例见 [旧版命名规则](rules/input/legacy.toml)。
 - `rules/output/` 保留一个 TOML 文件。目录和文件名模板可引用 `{actors}`、`{number}`、`{ext}` 和组件名。布尔组件使用 `true_value`、`false_value`，文本或数字组件使用含 `{value}` 的 `format` 和可选的 `empty`。新增自定义属性后，可添加同名或不同名组件并在模板中引用。
 
 ## 归档与失败处理

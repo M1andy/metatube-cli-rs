@@ -3,10 +3,3 @@ name = "part"
 type = "regex"
 pattern = '(?: - |[-_. ])(?:cd|part)[-_. ]?(?<part>[1-9]\d*)$'
 capture = { part = "integer" }
-
-# 仅 FC2 PPV 支持裸数字分段。
-[[rules]]
-name = "fc2_part"
-type = "regex"
-pattern = '^(?<keep>FC2-?PPV-\d+)-(?<part>[1-9]\d?)$'
-capture = { part = "integer" }

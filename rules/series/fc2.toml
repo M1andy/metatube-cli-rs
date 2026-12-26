@@ -1,0 +1,13 @@
+# 本地系列优先于 MetaTube。只在完整编号之后匹配分段。
+name = "FC2"
+enabled = true
+pattern = '^FC-?2(?:[-_]?PPV)?[-_](?<series_id>[0-9]+)(?:$|[-_. ])'
+number = 'FC2-{series_id}'
+directory = 'FC2/{number}'
+
+# 裸数字 1–99，或显式分段。字母后缀交给公共规则，避免误判 -C。
+[[rules]]
+name = "fc2_part"
+type = "regex"
+pattern = '(?:(?: - |[-_. ])(?:cd|part|disc|disk|pt)[-_. ]?|[-_])(?<part>0?[1-9]|[1-9][0-9])$'
+capture = { part = "integer" }

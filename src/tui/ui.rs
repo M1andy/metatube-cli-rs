@@ -253,7 +253,10 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
             _ => ACCENT,
         };
         let label = task.attributes.as_deref().unwrap_or_default();
-        let name_width = if stacked {
+        let split_stage = stacked && label.width() + stage.width() + 3 > width;
+        let name_width = if split_stage {
+            width.saturating_sub(stage.width() + 3)
+        } else if stacked {
             width.saturating_sub(2)
         } else {
             width.saturating_sub(stage.width() + label.width() + 4)
@@ -263,6 +266,13 @@ fn render_tasks(frame: &mut Frame, area: Rect, app: &App) {
             format!("{} ", app.spinner_frame()).fg(color),
             name.fg(TEXT),
         ]);
+        if split_stage {
+            line.push_span(" ".repeat(width.saturating_sub(line.width() + stage.width())));
+            line.push_span(stage.fg(color));
+            lines.push(line);
+            lines.push(Line::from(truncate(label, width)).fg(MUTED));
+            continue;
+        }
         if stacked {
             lines.push(line);
             line = Line::from("  ");
@@ -916,6 +926,29 @@ mod tests {
             "识别番号",
             "还有4个任务",
         ] {
+            assert!(compact.contains(text), "{compact}");
+        }
+    }
+
+    #[test]
+    fn test_render_compact_fc2_part_and_version() {
+        let mut app = App::new("单次扫描", "localhost".into());
+        let filename = "FC2-0012345-02-C-LTX.mp4".to_string();
+        app.handle_event(AppEvent::FileStart {
+            filename: filename.clone(),
+        });
+        app.handle_event(AppEvent::FileAttributes {
+            label: crate::naming::parse(std::path::Path::new(&filename))
+                .unwrap()
+                .display_label(),
+            filename: filename.clone(),
+        });
+        app.handle_event(AppEvent::FileStage {
+            filename,
+            stage: Stage::Move,
+        });
+        let compact = squeezed_text(&mut app, 50, 16);
+        for text in ["FC2Part2", "已解码+有字幕", "移动文件"] {
             assert!(compact.contains(text), "{compact}");
         }
     }

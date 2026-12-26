@@ -112,7 +112,12 @@ pub async fn run_watch(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = &mut quit => break,
-            Some(path) = jobs.next(), if !jobs.is_empty() => { active.remove(&path); }
+            Some(path) = jobs.next(), if !jobs.is_empty() => {
+                active.remove(&path);
+                if jobs.is_empty() {
+                    processor.check_parts();
+                }
+            }
             event = rx.recv(), if jobs.len() < config.concurrency => {
                 let Some(candidate) = event else { break };
                 if active.insert(candidate.path.clone()) {

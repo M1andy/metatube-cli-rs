@@ -43,6 +43,10 @@ pub fn destination(
 ) -> Result<PathBuf> {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{(\w+)\}").unwrap());
     let profile = &ENGINE.profile;
+    let (directory, number) = match source.series {
+        Some(series) => (&series.directory, source.search_number.as_str()),
+        None => (&profile.output.directory, number),
+    };
     let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
     let mut values = BTreeMap::from([
         ("actors", actors.to_owned()),
@@ -53,9 +57,7 @@ pub fn destination(
         values.insert(name, component(spec, source));
     }
     let mut dest = root.to_owned();
-    for template in profile
-        .output
-        .directory
+    for template in directory
         .split('/')
         .chain([profile.output.filename.as_str()])
     {

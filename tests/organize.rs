@@ -158,6 +158,90 @@ fn test_organize_embedded_rules_preview_and_collision() {
 }
 
 #[test]
+fn test_organize_fc2_offline_across_directories_and_duplicate_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("in");
+    fs::create_dir_all(input.join("nested")).unwrap();
+    let files = [
+        ("FC2-0012345-1.mp4", "Original - Part 1.mp4"),
+        ("nested/FC2_PPV_0012345_02.mp4", "Original - Part 2.mp4"),
+        ("FC-2-0012345-C-LTX-1.mp4", "Restored-C - Part 1.mp4"),
+        ("FC2PPV-0012345-2-C_restored.mp4", "Restored-C - Part 2.mp4"),
+        ("FC2-0012345-C Copy B.mp4", "Original-C Copy B.mp4"),
+    ];
+    for (name, _) in files {
+        fs::write(input.join(name), name).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let preview = cli_with_server(root.path(), &server)
+        .args(["--dry-run", "--concurrency", "1"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&preview.stdout);
+    assert!(preview.status.success() && log.contains("5 成功"), "{log}");
+    assert!(log.contains("FC2 Part 2 · 已解码+有字幕"), "{log}");
+    assert!(
+        !log.contains("缺少 Part") && !log.contains("未标分段"),
+        "{log}"
+    );
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(!root.path().join("out").exists());
+    let output = cli(root.path()).output().unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("5 成功"), "{log}");
+    let dir = root.path().join("out/FC2/FC2-0012345");
+    for (name, suffix) in files {
+        assert!(!input.join(name).exists());
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("FC2-0012345 - {suffix}"))).unwrap(),
+            name
+        );
+    }
+    assert_eq!(fs::read_dir(root.path().join("out")).unwrap().count(), 1);
+    let duplicate = input.join("FC2PPV-0012345-CD01.mkv");
+    fs::write(&duplicate, "duplicate").unwrap();
+    let output = cli(root.path()).output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 跳过"));
+    assert_eq!(fs::read_to_string(&duplicate).unwrap(), "duplicate");
+    assert_eq!(
+        fs::read_to_string(dir.join("FC2-0012345 - Original - Part 1.mp4")).unwrap(),
+        files[0].0
+    );
+    assert!(!root.path().join("failed").exists());
+}
+
+#[test]
+fn test_organize_fc2_missing_parts_and_existing_versions() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("in");
+    fs::create_dir(&input).unwrap();
+    let run = || {
+        let output = cli(root.path()).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(input.join("FC2-12345-2.mp4"), "two").unwrap();
+    fs::write(input.join("FC2-12345-C-1.mp4"), "other").unwrap();
+    let log = run();
+    assert!(log.contains("缺少 Part 1"), "{log}");
+    let dir = root.path().join("out/FC2/FC2-12345");
+    assert!(dir.join("FC2-12345 - Original - Part 2.mp4").is_file());
+    fs::write(input.join("FC2PPV-12345-01.mp4"), "one").unwrap();
+    fs::write(input.join("FC2-12345-3.mp4"), "three").unwrap();
+    let log = run();
+    assert!(!log.contains("缺少 Part"), "{log}");
+    fs::write(input.join("FC2-12345.mp4"), "unknown").unwrap();
+    let log = run();
+    assert!(log.contains("未标分段"), "{log}");
+    assert_eq!(
+        fs::read_to_string(dir.join("FC2-12345 - Original.mp4")).unwrap(),
+        "unknown"
+    );
+}
+
+#[test]
 fn test_organize_conflicting_parts_leave_source_in_place() {
     let root = tempfile::tempdir().unwrap();
     let input = root.path().join("in");
